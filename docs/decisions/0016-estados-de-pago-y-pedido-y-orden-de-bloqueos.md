@@ -292,8 +292,13 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
       | `CANCELLED` | `PAID` | Sigue `CANCELLED` (A.6) | — | Error operativo y alerta. La florista decide si entrega o devuelve |
       | `CONFIRMED` o `PAID_WITHOUT_SLOT` | `PAID` | Sin cambios | — | Pago duplicado (A.22) |
 
+    - **La cancelación del otro intento abierto (precisión del 2026-11-21).**
+      - **Cuándo:** después de que la transacción que guarda el pago `PAID` y el pedido `CONFIRMED` o `PAID_WITHOUT_SLOT` termine correctamente, sin ningún bloqueo de la base tomado (D.6). Si esa transacción falla, no se cancela nada y el aviso responde 503 (D.4).
+      - **El otro intento se identifica dentro de la transacción**, con el pedido bloqueado, y la llamada usa su referencia después. Si todavía no tiene referencia (D.3), no se puede cancelar.
+      - **No depende de la confirmación ni la deshace.** Si la cancelación falla, no responde o no se puede hacer, el pago y el pedido quedan como se guardaron y el aviso responde 200. Se registra un error operativo con el código público del pedido y el id y la referencia del otro intento, sin datos personales.
+      - **Un reintento del aviso no vuelve a cancelar:** encuentra el pago `PAID` y no hace nada (D.4). La repetición es segura para la confirmación, pero la cancelación pendiente no se reintenta.
     - **El vencimiento de la retención no interviene.** Con la retención vencida y la franja todavía asignada, se confirma (D.10, P15).
-    - **El otro intento que siga `PENDING`** se resuelve por su cuenta, con el aviso o con la conciliación (A.17). Si se aprueba, aplica A.22. No se crea ningún pago nuevo.
+    - **El otro intento que siga `PENDING`**, porque la cancelación falló o no se pudo pedir, se resuelve por su cuenta. Su cobro vence a los 15 minutos de crearse, y cuando Mercado Pago lo informa cerrado, un aviso de ese intento o la conciliación (A.17) cierran el pago. Si se aprueba antes, aplica A.22. No se crea ningún pago nuevo.
     - **Límite aceptado:** solo se detecta si llega el aviso o una consulta (A.17).
 22. **Pagos duplicados (aprobada el 2026-11-14).**
     - **Dos pagos internos aprobados en un mismo pedido.** Si un pedido ya `CONFIRMED` o `PAID_WITHOUT_SLOT` recibe otra aprobación verificada:
@@ -440,7 +445,17 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
        | Esperar el bloqueo del pedido o del pago | 5 s |
        | **Total en el peor caso** | **unos 19 s** |
 
+       - **Excepción aceptada (decisión del 2026-11-21):** la cancelación de A.21 va después de guardar y antes de responder, con los mismos tiempos que la consulta (3 s y 8 s). En el peor caso el aviso pasa de los 22 s. No hay daño, porque el reintento encuentra el pago `PAID` y no hace nada. Se descartaron los tiempos más cortos (la cancelación fallaría justo cuando la pasarela está lenta) y el trabajo en segundo plano (complejidad nueva para un caso raro). El detalle está en A.21.
        - Son valores técnicos: van en la configuración, no en la base de datos, y se ajustan con lo que se vea en producción.
+       - **Precisión del 2026-11-20: cómo se aplican la conexión y el bloqueo.**
+         - **Conexión, 3 s:** `spring.datasource.hikari.connection-timeout`, para toda la aplicación. Es solo la espera por una conexión del grupo, no un límite para las consultas. Si el aviso no la consigue, responde 503 sin cambiar nada. El efecto en el resto se mide en el pendiente 56; si perjudica, se evalúa un grupo exclusivo para el aviso.
+         - **Bloqueo, 5 s:** solo en los bloqueos del procesamiento del aviso (pedido y pago), que también usará la conciliación (A.17), con la pista estándar de JPA `jakarta.persistence.lock.timeout`, sin SQL nativo. El bloqueo al iniciar un pago no cambia. Se verifica con pruebas en PostgreSQL real:
+           - la espera del bloqueo falla aproximadamente a los 5 s, sin esperar a que se libere el bloqueo;
+           - no deja cambios y el aviso responde 503;
+           - el límite no queda en la conexión cuando se reutiliza;
+           - el bloqueo del pago se prueba aparte.
+
+           Si Hibernate no respetara la pista, la alternativa se decide antes de usarla.
        - La espera al **crear** el cobro (5 s de conexión y 15 s de respuesta) no cambia: ahí espera el cliente, no la pasarela.
        - Si se llega a cualquiera de estos límites, se responde **503** y no se cambia nada. La pasarela reintenta, y si el aviso no llega nunca, el job y la conciliación terminan resolviendo el pago (A.13 y A.17).
      - **Requisito de diseño: la recepción del aviso va separada de su procesamiento.**
@@ -464,6 +479,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
 9. **El job revisa el pedido antes de liberar (precisada el 2026-11-13).**
    - Después de tomar el bloqueo del pedido, dentro de la transacción y antes de liberar la franja, el job vuelve a comprobar **el estado del pedido y `hold_expires_at`**.
    - Si el pedido ya no está `PENDING_PAYMENT`, o si su retención ya no está vencida (porque un intento nuevo la extendió), no libera.
+   - Tampoco libera ni cancela un pedido `PENDING_PAYMENT` con `no_slot_since` lleno (D.10, precisión del 2026-11-20).
    - Nunca decide con lo que leyó antes de tomar el bloqueo.
    - Junto con A.9 y A.11, crear un intento y liberar la franja se excluyen: crear un intento exige la retención vigente, liberar exige la retención vencida, y las dos comprobaciones se hacen con el mismo bloqueo del pedido.
 10. **Invariante: una aprobación y la transición de su pedido se guardan juntas (aprobado el 2026-11-13; precisado el 2026-11-14).**
@@ -474,6 +490,19 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
       - **Decide si la franja sigue asignada, no si venció la retención:** `PENDING_PAYMENT` → `CONFIRMED`, y conserva la franja; `PENDING_PAYMENT_NO_SLOT` → `PAID_WITHOUT_SLOT`.
       - La retención es el plazo para crear intentos (A.9) y para que el job libere la franja (D.9). No es la propiedad de la franja: mientras no se libera, la franja sigue contada para el pedido.
       - **Comprobación defensiva:** si el pedido está `PENDING_PAYMENT` pero no tiene la franja asignada, el invariante de D.5 está roto. No se confirma; se registra un error operativo para revisión manual.
+      - **Precisión del 2026-11-20: cómo se comprueba y qué pasa si falla.**
+        - No hay un registro por pedido: la franja solo cuenta los cupos ocupados (`booked`). Por eso se deduce del pedido: `PENDING_PAYMENT` con `no_slot_since` vacío tiene la franja; `PENDING_PAYMENT` con `no_slot_since` lleno rompe el invariante de D.5 (distinto del de D.10, que trata un pago `PAID` con el pedido pendiente, y cuya reparación no aplica aquí).
+        - `no_slot_since` se anota una sola vez, en la transición a `PENDING_PAYMENT_NO_SLOT`, en la misma transacción que libera la franja (D.5), y ningún código la borra ni la cambia después. No se anota al cancelar (A.12): significa "entró en `NO_SLOT`" (A.17), no "liberó la franja".
+        - **Si falla:** no se cambia nada. El pago no cambia de estado (sigue `PENDING`, o cerrado si era un intento cerrado, A.21), no se guarda el estado del proveedor y el pedido no cambia. Se registra un error operativo, con el código público del pedido, el id del pago y la referencia del cobro, sin datos personales. La transacción se deshace y el aviso responde 503. No se marca `PAID`, porque dejaría un pago `PAID` con el pedido pendiente.
+        - **La misma comprobación vale para el job antes de liberar (D.9, PR 3):** un pedido `PENDING_PAYMENT` con `no_slot_since` lleno no se libera de nuevo ni se cancela; se registra el mismo error operativo.
+        - **Recuperación:**
+          - Depende de los reintentos de Mercado Pago, sin intervalo ni plazo garantizados. El código procesa el siguiente reintento en cuanto la comprobación pasa, aunque los cupos sigan mal: por eso quien corrige debe resolver la inconsistencia real, no solo lo que mira la comprobación.
+          - La corrección manual revisa juntos el estado del pedido, `no_slot_since` y los cupos de la franja, y los deja coherentes entre sí, según la máquina de estados (sección C) y D.5.
+          - Como el contador no dice de quién son los cupos, se compara `booked` con la suma de los cupos de los pedidos de esa franja que deberían tenerlos.
+          - Ejemplo: si la marca está anotada, los cupos del pedido ya no están contados y el pedido no se había cancelado, el estado coherente es `PENDING_PAYMENT_NO_SLOT`; si ya se había cancelado (A.16), es `CANCELLED`. Se distingue por sus pagos: si todos están cerrados, se había cancelado (A.16); si uno sigue `PENDING`, estaba en `PENDING_PAYMENT_NO_SLOT`.
+          - Nunca se borra la marca ni se cambia solo el estado para que pase la comprobación.
+          - La conciliación (A.17, PR 3) es una segunda vía para detectarlo y reintentarlo. Ni ella ni el job resuelven mientras la inconsistencia siga, porque usan el mismo punto de decisión (D.10).
+        - **Limitación:** no detecta cambios manuales en la base (el contador de la franja, volver de `CANCELLED` a `PENDING_PAYMENT` o borrar la marca) ni un error de código que libere sin cambiar el estado. Lo segundo lo previenen D.5 y sus pruebas; los cambios manuales quedan fuera de toda comprobación automática. Detectarlos todos exigiría registrar las reservas por pedido en la agenda: es una decisión propia, fuera del PR 2.
       - La ventana en que se confirma con la retención vencida es lo que tarda el job en liberar: su frecuencia, la espera de A.19 y los casos que no liberan (A.14, A.15). Si el job no corre, la ventana se alarga (P17).
     - Cuando el estado del pedido admite la transición, se guarda en la misma transacción que el pago, con el pedido bloqueado (D.5 y D.7). Si falla, se deshace todo: el pago sigue en su estado anterior, el aviso responde un error y la pasarela reintenta, o el job o la conciliación lo resuelven en su siguiente pasada.
     - **Cuando el estado del pedido no admite transición** (`CANCELLED`, o ya pagado por otro intento), el pago se registra `PAID` igual, el pedido no cambia y se registran un error operativo y una alerta (A.21 y A.22).
@@ -491,7 +520,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 | Crear el cobro | Nada en la base | Fuera de toda transacción (D.6) | — |
 | `attachCheckout` | Referencia y URL del pago | Actualización condicional (D.8) | — |
 | `markFailed` | Estado del pago | Actualización condicional (D.8); también ante una falta de respuesta al crear (D.3, P6); guarda el motivo (P5) | — |
-| Aviso de Mercado Pago | Pago y pedido; nunca la franja (D.4) | D.2; la regla central de D.4; D.5 a D.7; criterio común de D.10; A.21 y A.22 | — |
+| Aviso de Mercado Pago | Pago y pedido; nunca la franja (D.4). En Mercado Pago, solo la cancelación de A.21 | D.2; la regla central de D.4; D.5 a D.7; criterio común de D.10; A.21, con la cancelación después del commit; y A.22 | — |
 | Job de vencimiento (PR 3) | Pago, pedido y franja | D.6, D.7 y D.9; C2 para `processing / in_process` y `processing / pending_review_manual`; A.13 a A.15; A.18 a A.20 | El módulo dueño (P12); qué pasa si no corre (P17); el mecanismo de las alertas (P11) |
 | Conciliación | Pago y pedido; nunca la franja | D.6, D.7 y D.10; A.17 | El módulo dueño (como P12); el mecanismo de las alertas (P11) |
 | Cambio de opción de pago (PR 2b, después del PR 2; hasta entonces, 409) | Pago y un pago nuevo | D.6 y D.7; cierre verificado del cobro anterior antes de crear el nuevo; reutiliza la consulta de D.4, el punto de decisión de D.10 y la cancelación de A.13 (P13, partes 1 y 2); cerrar el anterior y guardar el nuevo, en una sola transacción; el intento cerrado cuenta para el tope de A.9 (P13, partes 1 a 3) | — |
@@ -512,7 +541,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - Validar `payment.mercadopago.checkout-expiration` al arrancar, con un máximo (por ejemplo, no más que los minutos de la opción). A.19 supone un vencimiento corto; el valor de 24 horas usado en V1 era solo para la prueba.
 - Registrar cada par de estado y detalle recibido de la pasarela y alertar ante uno no visto antes, para detectar si producción difiere del sandbox.
 
-**Hechos del código actual que habrá que cambiar** (revisados el 2026-11-12 en `main`, 6f46a3c; estado al 2026-11-20 en `feat/payment-foundations`, `75adb8d`, parte 1 del PR 2, todavía sin PR):
+**Hechos del código actual que habrá que cambiar** (revisados el 2026-11-12 en `main`, 6f46a3c; estado al 2026-11-20 en `feat/payment-foundations`, `75adb8d`, parte 1 del PR 2, fusionada en `main` (#66). Los commits citados son los del PR #66; en `main` quedaron juntos en `78b131b`):
 - `StartPaymentService.start` revisa el estado del pedido fuera de la transacción, y `PaymentAttemptService.reserve` ignora que `OrderHoldService.extendHold` no pudo extender la retención. Es la carrera del contexto.
   - **Resuelto (`3cc37f2`):** `reserve` bloquea el pedido y revisa su estado y su retención dentro de la transacción. `extendHold` corre con el bloqueo puesto, así que nadie cambia el pedido en medio.
 - `PaymentAttemptService.attachCheckout` y `markFailed` guardan la fila entera con `save()`. No cumplen D.8.
@@ -520,9 +549,9 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - No hay bloqueo de fila sobre pedidos ni sobre pagos (D.7).
   - **En parte (`3cc37f2`):** el pedido se bloquea al iniciar un pago, con la operación pública de pedidos. **Falta** el bloqueo del pago, que usa el aviso (parte 2).
 - No existe la operación de liberar una franja. `ReserveSlotService` solo reserva.
-  - **Sigue pendiente.**
+  - **Sigue pendiente (PR 3, con el job).**
 - El pedido no tiene reglas de transición (sección C).
-  - **Resuelto en el dominio (`f8ae2ae`):** `OrderStatus.canTransitionTo`. Las operaciones que las usan (confirmar, pasar a sin franja y cancelar) llegan en la parte 2.
+  - **Resuelto en el dominio (`f8ae2ae`):** `OrderStatus.canTransitionTo`. Las operaciones que usa el aviso (confirmar, pasar a pagado sin franja y cancelar un pedido sin franja) llegan en la parte 2. Pasar a sin franja y cancelar un pedido pendiente llegan con el job (PR 3).
 - `StartPaymentService.start` marca `FAILED` ante cualquier excepción de la pasarela, incluidos los tiempos agotados. Con P6 eso es correcto (D.3); falta guardar el motivo (P5).
   - No pone dinero en riesgo: la URL de pago solo llega al cliente después de `attachCheckout`, así que nadie puede pagar un intento que no tiene referencia.
   - **Resuelto:** el motivo se guarda desde `cd67b6f`, y su clasificación (precisión de P5) está en `75adb8d`.
@@ -551,6 +580,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - `waiting_retry` antes y después del margen, con cada fila de A.19.
 - `failed / failed` al vencer la retención (A.20).
 - Aprobación de un intento `EXPIRED` en cada estado del pedido de A.21, incluido con otro intento `PENDING`.
+- Aprobación de un intento cerrado con otro intento `PENDING`: la cancelación se pide solo después del commit. Si el guardado falla, no se pide. Si la cancelación falla, el pago y el pedido quedan confirmados, el aviso responde 200 y se registra el error. Un reintento del aviso no vuelve a pedirla (A.21).
 - Aprobación con `hold_expires_at` vencido y la franja todavía asignada: el pedido queda `CONFIRMED`, por el aviso, por el job y por la conciliación (D.10).
 - Aprobación cuando el job ya liberó la franja: `PAID_WITHOUT_SLOT`.
 - Pedido `PENDING_PAYMENT` sin la franja asignada: no se confirma; se registra un error operativo (D.10).
