@@ -11,6 +11,7 @@ import com.floralshop.backend.ordering.application.port.out.OrderSettingsReposit
 import com.floralshop.backend.ordering.application.service.CreateOrderService;
 import com.floralshop.backend.ordering.application.service.OrderHoldService;
 import com.floralshop.backend.ordering.application.service.OrderLockService;
+import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService;
 import com.floralshop.backend.ordering.application.service.OrderQueryService;
 import com.floralshop.backend.scheduling.application.service.DeliveryOptionsService;
 import com.floralshop.backend.scheduling.application.service.ReserveSlotService;
@@ -42,5 +43,12 @@ class OrderingBeanConfig {
     @Bean
     OrderLockService orderLockService(OrderRepositoryPort orders) {
         return new OrderLockService(orders);
+    }
+
+    // Sin transacción propia: el pedido cambia en la misma transacción que el pago, con el pedido ya bloqueado
+    // (ADR 0016, D.5 y D.7). El adaptador exige esa transacción (MANDATORY).
+    @Bean
+    OrderPaymentOutcomeService orderPaymentOutcomeService(OrderRepositoryPort orders) {
+        return new OrderPaymentOutcomeService(orders);
     }
 }

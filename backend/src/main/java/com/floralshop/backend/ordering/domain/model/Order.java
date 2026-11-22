@@ -14,11 +14,13 @@ import java.util.UUID;
 // craftingHours y slotUnits son los del carrito completo, calculados por CartWorkloadService.
 // holdExpiresAt: hasta cuándo retiene su franja mientras está pendiente de pago (ADR 0012: vencer el cupo
 // es asunto del pedido). Cada intento de pago la extiende, pero nunca más allá de holdLimitAt.
+// noSlotSince: cuándo entró en PENDING_PAYMENT_NO_SLOT (ADR 0016, A.17 y D.10). Se anota una sola vez, en esa
+// transición, y se conserva como historial cuando el pedido sale de ese estado. Null si nunca entró.
 public record Order(Long id, UUID publicCode, OrderStatus status, CustomerContact customer,
                     String deliveryAddress, long zoneId, String zoneName, BigDecimal shippingFee,
                     long slotId, LocalDate slotDate, LocalTime slotStart, LocalTime slotEnd,
                     int craftingHours, int slotUnits, List<OrderLine> lines,
-                    Instant holdExpiresAt, Instant holdLimitAt) {
+                    Instant holdExpiresAt, Instant holdLimitAt, Instant noSlotSince) {
 
     public Order {
         Objects.requireNonNull(publicCode, "El código público es obligatorio");
@@ -45,6 +47,18 @@ public record Order(Long id, UUID publicCode, OrderStatus status, CustomerContac
         if (lines.isEmpty()) {
             throw new IllegalArgumentException("Un pedido tiene al menos una línea");
         }
+        // La misma regla que la base (ck_order_no_slot_since, migración V10).
+        if (status == OrderStatus.PENDING_PAYMENT_NO_SLOT && noSlotSince == null) {
+            throw new IllegalArgumentException("Un pedido sin franja tiene que tener anotado desde cuándo");
+        }
+    }
+
+    // Si el pedido está pendiente de pago y conserva su franja (ADR 0016, D.10, precisión del 2026-11-20). No hay un
+    // registro por pedido en la agenda, así que se deduce del pedido: PENDING_PAYMENT con noSlotSince vacío. Un
+    // PENDING_PAYMENT con la marca anotada rompe el invariante de D.5: la franja se liberó sin cambiar el estado.
+    // Solo responde sobre pedidos pendientes de pago: un CONFIRMED también tiene su franja, pero da false.
+    public boolean isPendingWithSlot() {
+        return status == OrderStatus.PENDING_PAYMENT && noSlotSince == null;
     }
 
     public BigDecimal subtotal() {

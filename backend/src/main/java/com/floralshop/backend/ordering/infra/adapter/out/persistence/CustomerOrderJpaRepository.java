@@ -31,4 +31,20 @@ interface CustomerOrderJpaRepository extends JpaRepository<CustomerOrderJpaEntit
             where o.id = :id and o.status = :pending and :until <= o.holdLimitAt
             """)
     int updateHold(@Param("id") long id, @Param("until") Instant until, @Param("pending") OrderStatusColumn pending);
+
+    // Confirma solo un pedido que sigue pendiente de pago y conserva su franja (ADR 0016, D.10): la base lo
+    // comprueba aunque el servicio ya lo haya decidido. Solo cambia el estado. Devuelve cuántas filas cambió.
+    // clearAutomatically: después, las entidades que la transacción tenía en memoria se vuelven a leer de la base.
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update CustomerOrderJpaEntity o set o.status = :confirmed
+            where o.id = :id and o.status = :pending and o.noSlotSince is null
+            """)
+    int confirmWithSlot(@Param("id") long id, @Param("pending") OrderStatusColumn pending,
+                        @Param("confirmed") OrderStatusColumn confirmed);
+
+    // Cambia el estado solo si el pedido sigue en el esperado (ADR 0016, D.8). Solo cambia el estado.
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update CustomerOrderJpaEntity o set o.status = :to where o.id = :id and o.status = :from")
+    int changeStatus(@Param("id") long id, @Param("from") OrderStatusColumn from, @Param("to") OrderStatusColumn to);
 }

@@ -94,7 +94,7 @@ public class CreateOrderService {
         return orders.save(new Order(null, UUID.randomUUID(), OrderStatus.PENDING_PAYMENT, request.customer(),
                 request.deliveryAddress(), zone.id(), zone.name(), zone.shippingFee(),
                 slot.id(), slot.date(), slot.startTime(), slot.endTime(),
-                options.craftingHours(), options.slotUnits(), lines, holdExpiresAt, holdLimitAt));
+                options.craftingHours(), options.slotUnits(), lines, holdExpiresAt, holdLimitAt, null));
     }
 
     private static void checkLimits(List<CartLine> lines, OrderSettings limits) {

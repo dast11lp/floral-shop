@@ -59,7 +59,7 @@ class OrderControllerTest {
                 7L, "Chía", new BigDecimal("15000"), 9L, LocalDate.of(2026, 12, 18),
                 LocalTime.of(9, 0), LocalTime.of(11, 0), 96, 4,
                 List.of(new OrderLine(1L, "Ramo de rosas", "Grande", new BigDecimal("130000"), 2, 48, 2)),
-                Instant.parse("2026-12-10T15:15:00Z"), Instant.parse("2026-12-10T15:51:00Z"));
+                Instant.parse("2026-12-10T15:15:00Z"), Instant.parse("2026-12-10T15:51:00Z"), null);
     }
 
     @Test

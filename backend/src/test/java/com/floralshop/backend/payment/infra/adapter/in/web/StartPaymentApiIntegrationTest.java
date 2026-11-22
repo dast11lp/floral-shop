@@ -219,6 +219,34 @@ class StartPaymentApiIntegrationTest {
         pay("00000000-0000-4000-8000-000000000000", "CARD").andExpect(status().isNotFound());
     }
 
+    // ADR 0016, D.10: un pedido pendiente de pago con la marca de "sin franja" no se paga. El cliente ve el mismo
+    // 409 que un pedido que no se puede pagar, y queda un error operativo en el log, sin datos personales.
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void aPendingOrderWithTheNoSlotMarkIsAConflictAndLeavesAnOperationalError(CapturedOutput output)
+            throws Exception {
+        jdbc.update("update customer_order set no_slot_since = now() where public_code = ?::uuid", orderCode);
+
+        pay(orderCode, "CARD")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail").value(containsString("no está pendiente de pago")));
+
+        mercadoPago.verify(0, postRequestedFor(urlEqualTo("/v1/orders")));
+        assertThat(paymentCount()).isZero();
+        assertThat(output).contains("Error operativo", orderCode, "D.10").doesNotContain("ana@example.com");
+    }
+
+    // Un pedido que simplemente ya no se puede pagar no es un error operativo: no deja esa línea en el log.
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void aCancelledOrderIsAConflictWithoutAnOperationalError(CapturedOutput output) throws Exception {
+        jdbc.update("update customer_order set status = 'CANCELLED' where public_code = ?::uuid", orderCode);
+
+        pay(orderCode, "CARD").andExpect(status().isConflict());
+
+        assertThat(output).doesNotContain("Error operativo");
+    }
+
     // Si Mercado Pago falla, el intento queda FAILED (no pendiente a medias) y el cliente puede reintentar.
     // El reintento usa otra llave de idempotencia: es otro intento.
     @Test
