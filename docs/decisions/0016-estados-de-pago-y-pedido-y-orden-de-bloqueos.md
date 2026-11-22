@@ -144,7 +144,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
     - **Procesa cada pedido de corrido**, en tres fases:
       1. **Fase 1, sin transacción ni bloqueos:**
          - Si el pedido tiene un pago `PENDING`, consulta su estado a Mercado Pago. Si ese pago no tiene referencia, no consulta nada: se aplica la fila del intento a medio crear (D.3).
-         - Si está `created`, pide cancelarlo, siempre con la **misma llave de idempotencia para ese pago** (`X-Idempotency-Key`, obligatoria en ese endpoint).
+         - Si está `created`, pide cancelarlo con una **llave de idempotencia nueva en cada llamada** (`X-Idempotency-Key`, obligatoria en ese endpoint). La llave empieza con el código del pedido y el id del pago, para poder rastrearla: `cancel-{código del pedido}-{id del pago}-{UUID nuevo}`. Cada cancelación, salga bien o mal, deja una línea en el log. *(Cambiado el 2026-11-22: antes era la misma llave para ese pago; el porqué está en H, comprobaciones del 2026-11-22.)*
          - Si la cancelación no responde un 200 con `canceled` (un error, un 409, un tiempo agotado o una respuesta ambigua), no supone nada: **vuelve a consultar el estado real**, y vale lo que diga esa consulta.
          - Si el pedido tiene un pago `PAID`, consulta también ese cobro (ver la fila de reparación).
       2. **Fase 2, en una transacción corta:**
@@ -241,7 +241,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
 18. **`failed / expired`: el cobro venció con transacciones rechazadas (regla operativa provisional, aprobada el 2026-11-14).**
     - Se trata como vencimiento del cobro **solo si se cumplen las tres condiciones**:
       1. Mercado Pago informa estado `failed` y detalle `expired`.
-      2. Con los datos de la propia order (`created_date` más `expiration_time`), el vencimiento ya pasó.
+      2. Con los datos de la propia order (`created_date` más `expiration_time`), el vencimiento ya pasó. Se compara con el reloj del servidor, sin margen. Si alguna de las dos fechas falta o no se puede leer, el resultado es "no reconocido", no A.20 (F, "El adaptador de la pasarela", punto 4; 2026-11-22).
       3. Ninguna transacción está aprobada, en proceso o con un valor no reconocido: todas son `failed`, o no hay ninguna.
     - **Efecto:** el pago pasa a `EXPIRED`, igual que con `canceled / expired`.
       - Con la retención vigente, el pedido sigue `PENDING_PAYMENT` y se puede crear otro intento (A.12).
@@ -297,6 +297,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
       - **El otro intento se identifica dentro de la transacción**, con el pedido bloqueado, y la llamada usa su referencia después. Si todavía no tiene referencia (D.3), no se puede cancelar.
       - **No depende de la confirmación ni la deshace.** Si la cancelación falla, no responde o no se puede hacer, el pago y el pedido quedan como se guardaron y el aviso responde 200. Se registra un error operativo con el código público del pedido y el id y la referencia del otro intento, sin datos personales.
       - **Un reintento del aviso no vuelve a cancelar:** encuentra el pago `PAID` y no hace nada (D.4). La repetición es segura para la confirmación, pero la cancelación pendiente no se reintenta.
+      - **Usa la misma cancelación que el job (A.13):** una llave nueva en cada llamada, con el código del pedido y el id del pago como prefijo, y una línea en el log por cada cancelación, salga bien o mal (2026-11-22).
     - **El vencimiento de la retención no interviene.** Con la retención vencida y la franja todavía asignada, se confirma (D.10, P15).
     - **El otro intento que siga `PENDING`**, porque la cancelación falló o no se pudo pedir, se resuelve por su cuenta. Su cobro vence a los 15 minutos de crearse, y cuando Mercado Pago lo informa cerrado, un aviso de ese intento o la conciliación (A.17) cierran el pago. Si se aprueba antes, aplica A.22. No se crea ningún pago nuevo.
     - **Límite aceptado:** solo se detecta si llega el aviso o una consulta (A.17).
@@ -311,6 +312,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
       - **Nuestro pago se registra una sola vez:** pasa a `PAID` cuando la **order** está `processed / accredited`.
       - Nunca se cuentan transacciones ni se suman sus montos. El importe es el de nuestro pago (el del pedido).
       - Al registrar la aprobación, el adaptador revisa las transacciones. Si hay más de una aprobada, o la suma de las aprobadas supera el total de la order: el pago queda `PAID` igual, se registra un error operativo y una alerta, y la florista lo resuelve con la pasarela.
+      - **Precisión del 2026-11-22:** también es anomalía que no haya **ninguna** transacción aprobada, o que falte o no se pueda leer un monto. Lo cobrado se mide con `paid_amount`, no con `amount` (F, "El adaptador de la pasarela", punto 1; H, #17).
       - La pregunta está incluida en P20.
 23. **Mensajes al cliente según el motivo (criterio aprobado el 2026-11-14; los textos son orientativos).**
     - La página y el correo se basan en nuestro estado y su motivo, nunca en lo que trae la redirección desde la pasarela (D.2).
@@ -400,12 +402,12 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
         - Casos: una order "fantasma" de una creación sin confirmar (D.3); un aviso de order creada que llega antes de guardar la referencia (`attachCheckout`), cuando el cliente todavía no tiene el enlace; o una order ajena a la tienda en la misma cuenta.
         - En ninguno hay dinero en juego: nadie puede pagar una order cuyo enlace no entregamos. Responder con un error solo haría que la pasarela lo reenviara sin final, sin un pago que actualizar.
         - Vale por la misma razón que D.3: crear el cobro no cobra. Si una pasarela cobra al crear la operación, esta regla se revisa con su propia decisión.
-     3. Consultar el estado real a la pasarela, fuera de toda transacción (D.2 y D.6). Si no responde, no se cambia nada y se contesta con un error para que la pasarela reintente (D.3).
-     4. El adaptador traduce lo consultado a uno de cinco resultados, siempre con el par exacto de estado y detalle:
+     3. Consultar el estado real a la pasarela, fuera de toda transacción (D.2 y D.6). Si no responde, no se cambia nada y se contesta con un error para que la pasarela reintente (D.3). Una respuesta anómala (un 4xx, un 200 que no es JSON u otro `id`) cuenta como "no responde" (F, "El adaptador de la pasarela", punto 2; 2026-11-22).
+     4. El adaptador traduce lo consultado a uno de cinco resultados, siempre con el par exacto de estado y detalle. Los valores tienen que cumplir un formato, y si no, el resultado es "no reconocido" (F, "El adaptador de la pasarela", punto 1):
         - **aprobado:** `processed / accredited`;
         - **cerrado:** `canceled / canceled`, `canceled / expired`, o `failed / expired` con las condiciones de A.18;
         - **reembolsado:** `refunded / refunded`;
-        - **sin cambio:** `created / created`, `processing / in_process`, `processing / pending_review_manual` (A.2), `action_required / waiting_retry` (A.19), o `failed` sin cierre confirmado (A.20);
+        - **sin cambio:** `created` sin detalle o `created / created` (Mercado Pago no envía el detalle de una order recién creada, aunque su documentación diga `created`; ver H, comprobaciones del 2026-11-22), `processing / in_process`, `processing / pending_review_manual` (A.2), `action_required / waiting_retry` (A.19), o `failed` sin cierre confirmado (A.20);
         - **no reconocido:** cualquier otro par, incluidos `action_required / waiting_capture` (A.14), un `canceled` o un `processing` con otro detalle (A.2, P14) y `processed / partially_refunded` (P14).
      5. En una transacción, bloquear el pedido y después el pago (D.7), releer los dos y aplicar la tabla de abajo, con actualizaciones condicionales (D.8).
      6. Los efectos hacia afuera (avisos al cliente o a la florista) solo salen si **en esta transacción** hubo un cambio de estado. Mientras no exista su mecanismo (P11), se registran en el log.
@@ -541,6 +543,71 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - Validar `payment.mercadopago.checkout-expiration` al arrancar, con un máximo (por ejemplo, no más que los minutos de la opción). A.19 supone un vencimiento corto; el valor de 24 horas usado en V1 era solo para la prueba.
 - Registrar cada par de estado y detalle recibido de la pasarela y alertar ante uno no visto antes, para detectar si producción difiere del sandbox.
 
+**El adaptador de la pasarela: consultar y cancelar** (paso 1 de la parte 2 del PR 2; decidido el 2026-11-21 y el 2026-11-22). Lo que lo respalda está en H, "Comprobaciones del 2026-11-21 y del 2026-11-22".
+- **El puerto `PaymentGateway` suma dos operaciones:**
+  - `queryStatus(referencia del cobro)`;
+  - `cancelCheckout(CancelRequest)`, con la referencia del cobro, el código del pedido y el id del pago.
+
+  Las dos usan un segundo cliente HTTP, con 3 s de conexión y 8 s de respuesta (D.4 y A.21). Crear el cobro sigue con 5 s y 15 s.
+
+1. **Qué devuelve la consulta.**
+   - Un `GatewayStatus` con cuatro datos: el resultado, el estado y el detalle originales del proveedor, y una marca de anomalía (A.22).
+   - **Los resultados** son `APPROVED`, `EXPIRED`, `CANCELLED`, `REFUNDED`, `UNCHANGED` y `UNRECOGNIZED`. Son los cinco de D.4, con "cerrado" separado en sus dos variantes.
+   - **`UNCHANGED` y `UNRECOGNIZED` no son intercambiables:** el segundo pide error operativo y alerta.
+   - El vocabulario de Mercado Pago no sale del adaptador. A.18 y A.20 se resuelven ahí dentro.
+   - **Los valores del proveedor** solo se aceptan con el formato `[a-z0-9_]{1,50}`. Las columnas de V10 tienen 50 caracteres.
+     - Cualquier otro valor (ausente, vacío, más largo o con otros caracteres) da `UNRECOGNIZED`, que no guarda nada (D.4).
+     - **Por qué el formato y no solo el largo:** un valor corto con un carácter nulo hace fallar el guardado en PostgreSQL. El único camino por el que llega a la base un texto que no controlamos es el detalle de A.20 (`failed` con cualquier detalle).
+     - **Única excepción:** `created` sin detalle, o `created / created`, da `UNCHANGED`, y el detalle se guarda vacío. Mercado Pago no envía el detalle de una order recién creada (H, #1).
+     - **`GatewayStatus` vuelve a comprobar el formato** en los resultados conocidos, y acepta un detalle vacío. Solo el adaptador decide cuándo es válido.
+   - **El log:** con `UNRECOGNIZED`, el error operativo muestra el valor recibido.
+     - Lo recorta a 200 caracteres, avisando del largo real.
+     - Escapa todo lo que no sea ASCII imprimible: un salto de línea se ve como `\n`, y lo demás como `\uXXXX`.
+     - Afecta solo al log: la clasificación usa el valor completo, y nada recortado se guarda.
+   - **La marca de A.22 (`approvedTransactionsAnomaly`)** solo vale con `APPROVED`. Se enciende en cualquiera de estos casos:
+     - las transacciones `processed` no son exactamente una;
+     - la suma de sus `paid_amount` supera el `total_amount` de la order;
+     - falta alguno de esos montos o no se puede leer.
+
+     Se suma `paid_amount` y no `amount`, porque una transacción rechazada también trae `amount` (H, #17). El caso "ninguna aprobada" es un agregado a A.22. Con la marca encendida, el pago queda `PAID` igual, y se registran un error operativo y una alerta.
+2. **Las respuestas anómalas de la consulta.**
+   - Solo se traduce un 200, en JSON legible, con el mismo `id` que se pidió.
+   - **Todo lo demás se trata como si no hubiera respondido:** 401, 403, 404, 429 y otros 4xx, un 200 que no es JSON, u otro `id`.
+     - No cambia nada.
+     - Se registra un error operativo con el HTTP, los códigos de error de Mercado Pago y la referencia del cobro. Nunca el cuerpo, y con el escape del punto 1.
+     - El aviso responde 503 (D.4).
+   - **Dentro de un 200 válido, nada lanza una excepción.** Un campo que falta o viene mal lo resuelven las reglas del punto 1.
+   - **Por qué 503, incluso con un 404:**
+     - un 404 puede ser un token de otra cuenta, y no se distingue de un cobro inexistente;
+     - responder 200 perdería la aprobación tardía de un intento cerrado (A.21), que la conciliación no consulta.
+   - **Costo aceptado:**
+     - si el problema es permanente, Mercado Pago reenvía el aviso sin final y queda ruido en el log;
+     - hasta que exista P11, nadie se entera solo.
+   - **Para el job y la conciliación**, una respuesta anómala es "no respondió" (A.15).
+3. **La llave de la cancelación:** es nueva en cada llamada, con el formato `cancel-{código del pedido}-{id del pago}-{UUID nuevo}` (A.13). Cada cancelación, salga bien o mal, deja una línea en el log con:
+   - el pedido, el pago y el cobro;
+   - quién la pidió: el aviso (A.21), el job o el cambio de opción;
+   - la llave y el resultado.
+
+   Sin datos personales.
+4. **El vencimiento de A.18 (su condición 2):**
+   - Se cumple si `created_date + expiration_time` es igual o anterior a la hora actual, según el reloj del servidor (el `Clock` inyectado).
+   - Se comprueba en el adaptador, sin margen.
+   - Si alguna de las dos falta o no se puede leer, el resultado es `UNRECOGNIZED`: no saber no es lo mismo que "no venció".
+   - **Por qué sin margen:** Mercado Pago marca el vencimiento minutos después (H, #16). Si los relojes difirieran, el resultado sería A.20, que no cierra nada.
+5. **Qué devuelve la cancelación:**
+   - Un `CancelResult` con el resultado, la llave usada, el HTTP y los códigos de error.
+   - **Los resultados:**
+     - `CANCELLED`: un 200 con un cuerpo legible `canceled / canceled`;
+     - `ALREADY_CLOSED`: 409 `order_already_canceled`, que llega tanto si se canceló antes como si venció;
+     - `NOT_CANCELLABLE`: 409 `cannot_cancel_order`;
+     - `UNCONFIRMED`: todo lo demás.
+   - **Solo `CANCELLED` confirma.** Con lo demás, el job y el cambio de opción vuelven a consultar (A.13, P13), y el aviso solo lo registra (A.21).
+   - No lanza excepciones por culpa de la pasarela.
+   - El adaptador arma y devuelve la llave. La línea de log la escribe la aplicación, porque es la que sabe quién pidió la cancelación.
+- **Para el PR 3:** el job necesita saber qué tipo de "sin cambio" es (C2, A.19, A.20 o `created`) y, en A.19, las transacciones. El PR 3 amplía el resultado de la consulta con eso, sin vocabulario de Mercado Pago. El job nunca decide leyendo el estado del proveedor.
+- **Por comprobar:** `refunded / refunded` no se ha visto en el sandbox. Si Mercado Pago usa otro detalle, el resultado es `UNRECOGNIZED` con alerta, que es seguro.
+
 **Hechos del código actual que habrá que cambiar** (revisados el 2026-11-12 en `main`, 6f46a3c; estado al 2026-11-20 en `feat/payment-foundations`, `75adb8d`, parte 1 del PR 2, fusionada en `main` (#66). Los commits citados son los del PR #66; en `main` quedaron juntos en `78b131b`):
 - `StartPaymentService.start` revisa el estado del pedido fuera de la transacción, y `PaymentAttemptService.reserve` ignora que `OrderHoldService.extendHold` no pudo extender la retención. Es la carrera del contexto.
   - **Resuelto (`3cc37f2`):** `reserve` bloquea el pedido y revisa su estado y su retención dentro de la transacción. `extendHold` corre con el bloqueo puesto, así que nadie cambia el pedido en medio.
@@ -558,7 +625,10 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - La espera por una conexión a la base es la de HikariCP por defecto (30 s), y no hay un tiempo máximo de espera de bloqueos (`lock_timeout`). Los dos pasan de los límites del aviso (D.4, P16).
   - **Sigue pendiente (parte 2).**
 - `MercadoPagoGateway` usa un solo cliente HTTP con 5 s de conexión y 15 s de respuesta. La consulta del aviso necesita 3 s y 8 s (D.4).
-  - **Sigue pendiente (parte 2).**
+  - **Sigue pendiente (parte 2):** el segundo cliente sirve para consultar y para cancelar (ver "El adaptador de la pasarela", arriba).
+- **El comentario de la migración V10 no vale en un punto.** Dice que un estado desconocido del proveedor *"se guarda igual para poder alertar (A.14)"*. Contradice D.4 y A.14: con un resultado no reconocido no se guarda nada, y vale lo que dicen D.4 y A.14.
+  - El comentario no se corrige: cambiar una migración ya aplicada cambia su huella, y Flyway no deja arrancar la aplicación en las bases donde ya corrió.
+  - Error detectado el 2026-11-21.
 - Si ya hay un pago `PENDING` sin cobro, `StartPaymentService.start` responde que el cobro se está creando, sin plazo. Falta cerrar el intento a medio crear pasado el plazo de gracia (D.3).
   - **Resuelto al iniciar otro pago (`3cc37f2`):** plazo de gracia de 1 minuto. El cierre desde el job sigue en el PR 3 (D.3).
 - **Ningún componente cambia hoy el estado de un pedido de forma indirecta.** Sigue siendo cierto al 2026-11-20: la parte 1 solo cambia la retención, no el estado.
@@ -592,6 +662,30 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - El servicio de procesamiento del aviso se prueba sin HTTP, con "pasarela + referencia del cobro" (D.4).
 - Un aviso con una referencia desconocida responde 200, no consulta a la pasarela y no crea ningún pago (D.4).
 - Un aviso con la firma inválida, o sin firma, responde 401 y no consulta a la pasarela; sin clave configurada se rechazan todos (D.4).
+- **La consulta del adaptador** (WireMock):
+  - cada par conocido da su resultado;
+  - `created` sin detalle y `created / created` dan `UNCHANGED`;
+  - `processing` sin detalle, un detalle `""`, uno de 51 caracteres, uno con `\u0000`, uno con un `\ud800` suelto, uno con mayúsculas y uno con un salto de línea dan `UNRECOGNIZED`;
+  - uno de 50 caracteres en `failed` da `UNCHANGED`;
+  - crear un `GatewayStatus` conocido con un valor fuera de formato falla;
+  - en el log, el valor sale recortado y escapado, y lo que se guarda no cambia.
+- **La marca de A.22:**
+  - una sola transacción `processed` con `paid_amount` igual al total no la enciende (como la Order 3);
+  - la encienden dos `processed`, ninguna `processed`, una suma mayor que el total y un monto ausente o ilegible;
+  - con la marca encendida, el pago queda `PAID`.
+- **El vencimiento de A.18:**
+  - justo en el vencimiento da `EXPIRED`;
+  - un segundo antes da `UNCHANGED` (A.20);
+  - se prueban `PT15M`, `PT24H`, `P1D` y una fecha con zona `-05:00`;
+  - una fecha ausente o ilegible da `UNRECOGNIZED`.
+- **Las respuestas anómalas de la consulta** (401, 403, 404, 429, 400, 200 que no es JSON, otro `id`): no cambian nada, el aviso responde 503 y el error no muestra el cuerpo.
+- **La cancelación:**
+  - 200 con `canceled / canceled` da `CANCELLED`;
+  - 409 `order_already_canceled` da `ALREADY_CLOSED`;
+  - 409 `cannot_cancel_order` da `NOT_CANCELLABLE`;
+  - 423, 500, un tiempo agotado y un 200 ilegible dan `UNCONFIRMED`, sin lanzar excepciones;
+  - cada llamada lleva una llave distinta con el prefijo del pedido y el pago;
+  - cada cancelación deja una línea en el log.
 
 ### G. Cuestiones pendientes
 
@@ -683,14 +777,14 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
     - **El PR 2b reutiliza la lógica del PR 2; no crea un segundo mecanismo:**
       - la consulta del estado y su traducción son las del adaptador del aviso (D.4);
       - aplicar el resultado pasa por el mismo punto de decisión de D.10 (que ya incluye el cambio de opción entre sus caminos);
-      - la cancelación es la misma del job (A.13), con la misma llave de idempotencia por pago.
+      - la cancelación es la misma del job (A.13), con una llave nueva en cada llamada (cambiado el 2026-11-22).
   - *Resuelto (parte 2, 2026-11-15): qué se hace según el estado del cobro anterior.* Si es la misma opción (el cliente recargó la página), se devuelve el mismo cobro, como hoy. Si es otra opción:
 
     | El cobro anterior está… | Qué se hace | Respuesta al cliente |
     |---|---|---|
     | Sin referencia, dentro del plazo de gracia (D.3) | Nada | 409: "Tu pago se está iniciando; espera un momento" |
     | Sin referencia, con el plazo de gracia vencido | Se cierra como `FAILED`, "creación sin confirmar" (D.3), y se crea el nuevo | Va al pago nuevo |
-    | `created / created` | Se cancela (A.13), se vuelve a consultar y, solo con `canceled / canceled`, se crea el nuevo | Va al pago nuevo |
+    | `created` (sin detalle, o `created / created`) | Se cancela (A.13), se vuelve a consultar y, solo con `canceled / canceled`, se crea el nuevo | Va al pago nuevo |
     | `action_required / waiting_retry` | Igual que `created`. Si la pasarela no lo deja cancelar, o no confirma `canceled / canceled`, no se crea nada (V6) | Si se pudo, va al pago nuevo. Si no, 409: "Tu pago anterior sigue abierto; podrás cambiar de medio cuando venza, a las HH:MM" (vencimiento del cobro) |
     | `processing / in_process` o `processing / pending_review_manual` | Nada: no se puede cancelar y puede aprobarse | 409: "Tu pago está en revisión; espera el resultado" |
     | Aprobado (`processed / accredited`) | Se aplica la aprobación (D.10). No se crea nada | "Tu pago ya se aprobó" |
@@ -700,7 +794,7 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
     - **Para crear el nuevo**, la retención tiene que seguir vigente y el pedido no puede haber llegado al tope de intentos (A.9), revisados con el pedido bloqueado. Si no se cumple, no se hace el cambio.
     - **Cerrar el anterior y guardar el nuevo intento van en la misma transacción**, con el pedido bloqueado y después el pago (D.7), con actualización condicional sobre el anterior (D.8). Así nada se cuela entre los dos pasos.
     - **Las llamadas a la pasarela** (consultar, cancelar y crear el cobro nuevo) van fuera de la transacción (D.6). Crear el cobro nuevo sigue los pasos del inicio de un pago (D.3).
-    - **Sin probar:** si se puede cancelar una order en `waiting_retry` (V6). La tabla es segura igual, porque solo se crea el nuevo con `canceled / canceled` confirmado. Se prueba al construir el PR 2b.
+    - **Probado el 2026-11-22 (V6):** una order en `waiting_retry` sí se cancela y queda `canceled / canceled`, y el cliente ya no puede pagarla, ni siquiera desde una pestaña abierta antes. La tabla sigue exigiendo `canceled / canceled` confirmado por la consulta antes de crear el nuevo.
   - *Resuelto (parte 3, 2026-11-15): el intento cerrado por cambiar de opción **cuenta** para el tope de 5 (A.9)*, porque llegó a crear un cobro.
     - El tope limita cuántos cobros abre un pedido, y cada cambio de opción abre uno. Si no contara, como los reintentos dentro del checkout tampoco cuentan, alguien podría abrir cobros sin límite durante los 51 minutos, por ejemplo para probar tarjetas robadas.
     - Si el pedido llega al tope, el cambio no se hace y el cliente ve "Llegaste al máximo de intentos de pago para este pedido" (A.23). Puede crear un pedido nuevo con su carrito (A.9).
@@ -716,11 +810,11 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
     - `action_required / waiting_capture` → sin cambios, error operativo y alerta (A.14);
     - `failed / expired` con condiciones → `EXPIRED` (A.18, provisional);
     - `failed / failed` y `failed` con otros detalles → sigue `PENDING` (A.20, provisional);
-    - `action_required / waiting_retry` → sigue `PENDING` (A.19).
+    - `action_required / waiting_retry` → sigue `PENDING` (A.19);
+    - `created`, sin detalle o `created / created` → sigue `PENDING` (D.4; al vencer la retención, el job lo cancela, A.13). Agregado el 2026-11-22: Mercado Pago no envía el detalle de una order recién creada (H, comprobaciones del 2026-11-22).
   - *Falta:*
     - `canceled` con otro detalle distinto de `expired` y `canceled`;
     - `processed / partially_refunded`;
-    - `created` fuera del caso de A.13;
     - cualquier detalle de `processing` que no esté en A.2;
     - valores de transacción distintos de `failed`, `processed` y `processing` (hoy, no reconocidos: A.19).
 - **P15. Resuelta el 2026-11-14:** una aprobación confirma el pedido aunque `hold_expires_at` haya pasado, mientras la franja siga asignada (criterio común de D.10). Coincide con la fila de aprobación de A.13.
@@ -791,14 +885,82 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
   - Una order pagada (`processed / accredited`) responde HTTP 409 con el código `cannot_cancel_order`, y no cambia nada. El mensaje dice que solo se cancelan orders `action_required` o `created`.
   - Lo confirma la referencia oficial del endpoint, consultada el 2026-11-13: solo se cancelan esas dos, el éxito es un 200 y `X-Idempotency-Key` es obligatoria.
   - Una cancelación nuestra deja el detalle `canceled`; un vencimiento deja `expired`. Así se distingue uno del otro.
-- **V2b (pendiente).** Qué responde Mercado Pago al cancelar dos veces la misma order, con la misma llave y con otra distinta. La documentación no lo dice. El diseño de A.13 no depende de esa respuesta, porque ante cualquier cosa que no sea un 200 claro vuelve a consultar.
+- **V2b. Hecha el 2026-11-22.** La pregunta era qué responde Mercado Pago al cancelar dos veces la misma order, con la misma llave y con otra distinta. El resultado completo está en "Comprobaciones del 2026-11-21 y del 2026-11-22", más abajo:
+  - con la **misma llave** y la misma order, repite el 200 idéntico;
+  - con una **llave nueva**, responde 409 `order_already_canceled`.
+  
+  El diseño de A.13 sigue sin depender de esa respuesta: ante cualquier cosa que no sea un 200 claro, vuelve a consultar.
 - **V3.** El nombre real del tema de los avisos (`order`, `orders` u `orders_v2`; las páginas oficiales no coinciden), y si los reembolsos (`refunded`) llegan por el mismo tema.
 - **V5. Hecha el 2026-11-13.** Tres orders creadas por nuestra integración (una aprobada, una en revisión y una cancelada) devuelven `type: online`, `processing_mode: manual` y `capture_mode: automatic_async` al consultarlas con `GET /v1/orders/{id}`. Se leyó con la consulta, no con la respuesta de creación, que no guardamos; según la guía de Checkout Pro, la respuesta de creación trae el mismo valor.
   - *Dato relacionado con V1, sin comprobar:* la referencia dice que con `automatic_async` "la order puede permanecer en status=processing esperando actualización asíncrona". Podría explicar por qué OTHE y FUND quedaron `processing / in_process`. Es una hipótesis, no una conclusión.
 - **V4 (para la mejora futura de P6; no bloquea).** Repetir la creación de un cobro con la misma llave de idempotencia: ¿devuelve la misma order? Solo hace falta para la mejora futura de P6.
-- **V6 (propuesta, no bloqueante).** Cancelar una order en `waiting_retry`: qué estado queda y qué ve el cliente en la pestaña abierta.
-- **V7 (propuesta, no bloqueante).** El `expiration_time` mínimo que acepta Mercado Pago.
+- **V6. Hecha el 2026-11-22.** Una order en `action_required / waiting_retry` **sí se cancela**. Queda `canceled / canceled`, y su transacción rechazada pasa a `canceled / canceled_transaction`. Desde la pestaña que el cliente ya tenía abierta, el checkout todavía muestra el formulario de pago, pero **no deja pagar** ("Lo que querías pagar ya no se encuentra disponible"). El detalle está en "Comprobaciones del 2026-11-21 y del 2026-11-22".
+- **V7. Hecha el 2026-11-22.** Mercado Pago acepta un `expiration_time` de 30 segundos (`PT30S`); no se probó uno menor. Las orders con 30 segundos y con 1 minuto pasaron a `canceled / expired` entre 2,3 y 3 minutos después de vencer, igual que los 2,5 minutos observados con 15 minutos.
 - **V8 (pendiente, se hace al implementar el PR 2).** El formato exacto de la firma de los avisos de Orders: cómo se arma el texto que se firma (con `x-request-id`, el id del recurso y `ts`), y si `ts` cambia en cada reintento. La página de avisos lo explica en una pestaña ("Sin SDKs") que no se pudo leer. Se comprueba con un aviso real del sandbox. Con el resultado se revisa si conviene limitar la antigüedad del aviso (D.4).
+- **V9 (pendiente, no bloqueante): ¿Mercado Pago borra las orders vencidas después de unos días?**
+  - **Lo observado:**
+    - la Order 4 (`failed / expired`, creada el 2026-11-13) respondía 200 el 2026-11-21, y responde **404** el 2026-11-22, en dos consultas separadas por unas horas;
+    - las orders `failed / failed`, `canceled / canceled` y `processed / accredited` del 2026-11-12 y del 2026-11-13 siguen respondiendo 200;
+    - otras cuatro orders de prueba antiguas, de las que no se anotó el estado, ya daban 404 el 2026-11-21.
+  - **Por qué importa:** con D.4 y la decisión del adaptador (F, punto 2), un 404 cuenta como "no respondió". Un pago cuya order desapareciera no se resolvería nunca por consulta. Lo cubre la alerta de 24 horas de A.17, pero conviene saberlo.
+  - **Cómo se comprueba:** volver a consultar, días después, las orders de prueba del 2026-11-22 (`canceled / expired`, `canceled / canceled` y la de OTHE) y las antiguas. Anotar cuáles desaparecen, en qué estado estaban y cuántos días después. Se repite antes de abrir el PR de la parte 2.
+
+#### Comprobaciones del 2026-11-21 y del 2026-11-22 (para el paso 1 de la parte 2 del PR 2)
+
+**Por qué se hicieron.** Antes de construir la consulta y la cancelación en el adaptador, se revisó qué devuelve Mercado Pago de verdad. Hubo tres motivos:
+- la documentación no dice cómo se comporta la llave de idempotencia al cancelar (V2b);
+- las páginas oficiales no coinciden entre sí;
+- una regla aprobada (la llave fija por pago de A.13 y P13) se apoyaba en un comportamiento que nadie había comprobado.
+
+**Cómo se hicieron.**
+- Solo en el sandbox, con el token de pruebas leído del `.env` sin mostrarlo.
+- Se usaron scripts fuera del repositorio que solo imprimen estados, detalles, montos y códigos de error.
+- Se crearon 19 orders de prueba de 98.000. Todas terminaron canceladas o vencidas, y ninguna quedó pagada: solo en la prueba de V6 se intentó pagar.
+- Los dos pagos de V6 los hizo quien desarrolla, como invitado, con las tarjetas de prueba publicadas por Mercado Pago (titulares OTHE y APRO). Con un correo que no era de usuario de prueba, el checkout respondió *"Una de las partes con la que intentas hacer el pago es de prueba"*.
+- Ningún id real se escribe aquí (ADR 0002): las orders se nombran por lo que se probó.
+
+**Resultados.**
+
+| # | Prueba | Resultado |
+|---|---|---|
+| 1 | Consultar una order recién creada, con tarjeta, con PSE, sin `payment_method` y con vencimientos de 30 s, 1 min y 15 min; a los 0, 3, 15 y 45 s y cada 30 s durante 7 min; y después de abrir el checkout y el formulario de tarjeta sin pagar | Siempre `status: created` **sin la clave `status_detail`**, tanto al crear como al consultar |
+| 2 | Cancelar una order `created` | 200 → `canceled / canceled` |
+| 3 | Repetir la cancelación con la **misma llave** | 200, con un cuerpo **idéntico** al primero |
+| 4 | Cancelar con una **llave nueva** una order ya cancelada, o una ya vencida (`canceled / expired`) | 409 `order_already_canceled` |
+| 5 | Usar en **otra order** una llave ya usada | 409 `idempotency_key_already_used`; la otra order no cambia |
+| 6 | Usar para **cancelar** la llave con que se **creó** esa misma order | 409 `idempotency_key_already_used`: la llave vale para toda la cuenta, no por endpoint |
+| 7 | Usar en otra order una llave que antes recibió 409 `cannot_cancel_order`, 409 `order_already_canceled` o 400 `invalid_path_param` | 200, cancela: **los errores no quedan guardados** con la llave |
+| 8 | Dos cancelaciones simultáneas de la misma order, con la misma llave o con llaves distintas (3 veces) | Una da 200 y la otra 423 `resource_locked`; la order queda cancelada una sola vez |
+| 9 | Reenviar la llave que recibió el 423 | 409 `order_already_canceled`: el 423 tampoco queda guardado |
+| 10 | Cancelar una order pagada (`processed / accredited`), dos veces con la misma llave | 409 `cannot_cancel_order` las dos veces; la order no cambia |
+| 11 | Una llave que no es UUID | Aceptada |
+| 12 | Order de 2 h pagada con OTHE | `action_required / waiting_retry`; transacción `failed / rejected_by_issuer` |
+| 13 | Cancelar esa order | 200 → order `canceled / canceled`; transacción `canceled / canceled_transaction` |
+| 14 | Abrir de nuevo su enlace | "No se puede continuar con este pago" |
+| 15 | Pagar con APRO desde la pestaña que ya estaba abierta antes de cancelar | Bloqueado: "Lo que querías pagar ya no se encuentra disponible"; ninguna transacción nueva |
+| 16 | `expiration_time` de 30 s y de 1 min | Aceptados; la order pasa a `canceled / expired` entre 2,3 y 3 min después de vencer |
+| 17 | Consultar la Order 3 de V1, rechazada y después aprobada (2026-11-21) | Order `processed / accredited` con `total_amount` y `total_paid_amount` de 98.000. La transacción rechazada trae `amount`, pero **no** `paid_amount`; la aprobada (`processed / accredited`) trae los dos. Las otras dos orders aprobadas consultadas tenían una sola transacción `processed` |
+
+**Cruce entre la documentación y lo observado.**
+
+| Tema | Lo que dice la documentación (consultada el 2026-11-22) | Lo observado | Lo que usa este ADR |
+|---|---|---|---|
+| Detalle de una order recién creada | Las dos tablas "Estado de la order" (Checkout Pro y Checkout API) dicen `created / created` | `created` sin detalle (#1) | `created` sin detalle, o `created / created`: **sin cambio** (D.4). Lo documentado no se descarta, por si Mercado Pago lo corrige |
+| Cómo queda una order vencida | Checkout API: `canceled / expired` (y `failed / expired`). Checkout Pro: solo `canceled / canceled`, *"cancelada o expiró"* | `canceled / expired` (#16 y la prueba del 2026-11-12) | Lo observado: `canceled / expired` → `EXPIRED`. Una cancelación nuestra deja `canceled / canceled` (#2) |
+| `canceled_transaction` | Solo en el ejemplo de respuesta de "Cancelar order", como detalle de la order y de la transacción. No está en ninguna tabla | Solo en la **transacción** (#13); la order queda `canceled / canceled` | La order manda (D.4); el detalle de la transacción no se traduce |
+| Para qué sirve la llave | *"repetir solicitudes de manera segura"*; *"Para garantizar que cada solicitud sea única… Sugerimos el uso de un UUID V4 o strings aleatorias"*; de 1 a 128 caracteres | Repite solo el 200 (#3); no guarda los errores (#7 y #9); acepta llaves que no son UUID (#11) | Llave nueva en cada llamada (A.13) |
+| `idempotency_key_already_used` | Está en "Cancelar order" de Orders genérica y en "Crear order"; **no** en "Cancelar order" de Checkout Pro. *"ya fue utilizado… vuelve a intentar… enviando un nuevo valor"* | Solo con la misma llave en **otra** petición, incluso de otro endpoint (#5 y #6); repetir la misma petición no lo da (#3) | Un prefijo propio en la llave, y una llave nueva en cada llamada |
+| `resource_locked` (423) | Solo en "Crear order": *"Clave de idempotencia bloqueada"* | También al cancelar, incluso con llaves distintas: Mercado Pago bloquea la order mientras la procesa (#8); no queda guardado (#9) | Un 423 es un resultado sin confirmar: se vuelve a consultar (A.13) |
+| Qué se puede cancelar | Solo `created` o `action_required` | `created` (#2) y `action_required / waiting_retry` (#13) sí; `processed` no (#10) | Cancelar nunca toca un pago aprobado |
+| Pagar una order cancelada | No se documenta | Bloqueado, incluso desde una pestaña abierta antes (#15) | La cancelación de A.21 y P13 cierra el cobro de verdad |
+| Montos de las transacciones | Solo en ejemplos (`amount`, `paid_amount`) | `paid_amount` solo en la aprobada (#17) | Lo cobrado se mide con `paid_amount` (A.22) |
+| Cuánto tiempo se guarda una llave | No documentado; no existe una guía de idempotencia (las direcciones probadas dan 404) | Sin comprobar | Ninguna regla depende de esto |
+
+**Qué cambia en este ADR por estas comprobaciones.**
+- **D.4:** una order `created` sin detalle cuenta como "sin cambio".
+- **A.13 y P13:** la cancelación usa una llave nueva en cada llamada. Las comprobaciones mostraron que la llave fija también era segura (#3 y #7), pero depende de que los errores no se guarden, algo que no está documentado. La documentación sugiere UUID o un texto aleatorio.
+- **Se cierran V2b, V6 y V7.** Sigue sin comprobar cuánto tiempo guarda Mercado Pago una llave.
+- Las respuestas de la cancelación (#2, #4, #8 y #10) son la base para decidir qué devuelve la cancelación en el adaptador.
 
 ## Relación con otros ADR (reconciliación pendiente)
 Este borrador no modifica los ADR anteriores. Cuando se apruebe, cada uno recibirá una línea de estado que remita al 0016, y los puntos de abajo quedarán reconciliados según las decisiones pendientes.
@@ -845,3 +1007,7 @@ Este borrador no modifica los ADR anteriores. Cuando se apruebe, cada uno recibi
 - Mercado Pago, referencia "Cancelar order": https://www.mercadopago.com.co/developers/es/reference/orders/online-payments/cancel-order/post
 - Wompi, "Reintento de pago": https://docs.wompi.co/docs/colombia/reintento-de-pago/
 - Pruebas en el sandbox del 2026-11-13 y del 2026-11-14 (V1).
+- Mercado Pago, referencia "Cancelar order" de Checkout Pro, consultada el 2026-11-22 (el texto completo de `X-Idempotency-Key` se leyó en el navegador, porque está detrás de "Ver más"): https://www.mercadopago.com.co/developers/es/reference/online-payments/checkout-pro/cancel-order/post
+- Mercado Pago, referencias "Crear order" y "Obtener order por ID" de Checkout Pro, y "Estado de la order" de Checkout Pro y de Checkout API, consultadas el 2026-11-22: https://www.mercadopago.com.co/developers/es/reference/online-payments/checkout-pro/create-order/post y https://www.mercadopago.com.co/developers/es/reference/online-payments/checkout-pro/get-order/get
+- Mercado Pago, "Tarjetas de prueba" de Checkout Pro, consultada el 2026-11-22: https://www.mercadopago.com.co/developers/es/docs/checkout-pro/integration-test/test-cards
+- Pruebas en el sandbox del 2026-11-21 y del 2026-11-22 (H, "Comprobaciones del 2026-11-21 y del 2026-11-22").
