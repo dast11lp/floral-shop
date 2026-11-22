@@ -112,6 +112,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
    - Cambiar de opción de pago puede implicar cancelar el intento anterior y crear otro, también sin crear un pedido nuevo. Llega en el PR 2b, con el cierre del cobro anterior verificado antes de crear el nuevo (P13).
 9. **Límite de intentos (aprobado el 2026-11-13).**
    - **No se crea un intento nuevo si la retención del pedido ya venció.** El tiempo es el límite principal.
+   - Tampoco si el pedido está `PENDING_PAYMENT` con la marca `no_slot_since` anotada: es un dato inconsistente (D.10). Se responde igual que a un pedido que no se puede pagar, y queda un error operativo (F, "El pedido ante un pago resuelto"; 2026-11-22).
    - **Máximo 5 intentos por pedido.**
      - Solo cuentan los intentos que llegaron a crear el cobro en Mercado Pago (los que tienen referencia). Un intento que falló antes de crear el cobro no cuenta.
      - El tope solo se revisa al crear un intento nuevo, nunca mientras hay uno pendiente. Un intento cuya creación no se confirmó (`FAILED` sin referencia, D.3) no consume el tope. Un intento cerrado por cambiar de opción sí lo consume (P13).
@@ -607,6 +608,59 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
    - El adaptador arma y devuelve la llave. La línea de log la escribe la aplicación, porque es la que sabe quién pidió la cancelación.
 - **Para el PR 3:** el job necesita saber qué tipo de "sin cambio" es (C2, A.19, A.20 o `created`) y, en A.19, las transacciones. El PR 3 amplía el resultado de la consulta con eso, sin vocabulario de Mercado Pago. El job nunca decide leyendo el estado del proveedor.
 - **Por comprobar:** `refunded / refunded` no se ha visto en el sandbox. Si Mercado Pago usa otro detalle, el resultado es `UNRECOGNIZED` con alerta, que es seguro.
+- **Precisiones al programar y revisar el paso 1** (aprobadas el 2026-11-22; código en `064b4a4`). Todas van hacia el lado seguro:
+  - **La respuesta se lee como árbol JSON**, no con clases fijas, para que un campo de otro tipo dentro de un 200 válido no lance una excepción (punto 2).
+  - **Las transacciones:** una lista `transactions.payments` vacía significa "no hay ninguna". Si falta o tiene otra forma, no se puede leer: con `failed / expired` el resultado es `UNRECOGNIZED`, y con `processed / accredited` se enciende la marca de A.22.
+  - **Los montos de A.22** se aceptan en texto (`"98000"`, `"98000.00"`) o como número, con hasta 15 dígitos enteros y 4 decimales. Un monto negativo, más largo o de otro tipo es ilegible y enciende la marca.
+    - Por qué el tope: sin él, un valor como `1e99999999` se lee sin problema, pero sumarlo obliga a escribir millones de dígitos, y la consulta no terminaba (comprobado el 2026-11-22).
+  - **El vencimiento de A.18 (punto 4):** una duración cero o negativa (`PT0S`, `PT-1M`), o en meses (`P1M`), es ilegible y da `UNRECOGNIZED`.
+  - **Quién escribe en el log:**
+    - con `UNRECOGNIZED` o con la marca de A.22, el adaptador escribe un aviso con la referencia, la razón y los valores recortados y escapados;
+    - el error operativo con el pedido y el pago lo escribe quien consulta.
+  - **Ningún error lleva el cuerpo de la respuesta,** ni en su mensaje ni en sus causas. Los códigos de error van escapados.
+    - "No respondió" muestra la causa de red (por ejemplo, un tiempo agotado o una conexión rechazada) solo si es una excepción de red del propio Java: un error al leer el JSON puede citar un trozo del cuerpo.
+    - Lo mismo vale desde ahora para crear el cobro. Antes, un 5xx dejaba el cuerpo completo en el log y los códigos sin escapar (corregido el 2026-11-22).
+  - **La cancelación:**
+    - un 200 solo confirma si además trae el mismo `id`;
+    - un 409 da `ALREADY_CLOSED` o `NOT_CANCELLABLE` solo si hay al menos un código de error y todos son ese (la misma regla que al crear, P5).
+  - **La llave de la cancelación:** el código del pedido solo acepta letras, números y guiones (hasta 64), y el id del pago tiene que ser positivo. Así ningún carácter rompe el encabezado HTTP, y la llave más larga posible mide 128, el máximo de Mercado Pago.
+  - **Comprobado con pruebas:**
+    - el tiempo máximo cubre también un cuerpo que llega gota a gota;
+    - las redirecciones no se siguen, y cuentan como "no respondió", para que el token no viaje a otra dirección;
+    - la referencia del cobro se codifica en la ruta: una `/` o un `?` no la llevan a otra ruta de la API.
+
+**El pedido ante un pago resuelto** (paso 2 de la parte 2 del PR 2; aprobado el 2026-11-22; código en `ca8054d`):
+- **El criterio común de D.10 vive en pedidos** (`OrderPaymentOutcomeService`), junto a los datos del pedido. El aviso, el job y la conciliación lo usan igual. **Siempre devuelve lo que decidió;** nunca cambia nada en silencio.
+- **Se llama con el pedido ya bloqueado,** dentro de la transacción en la que se guarda el pago (D.5 y D.7).
+- **Al aprobarse un pago** (`applyApproval`):
+
+  | El pedido está… | Resultado | Qué cambia |
+  |---|---|---|
+  | `PENDING_PAYMENT` sin la marca | `CONFIRMED` | Pasa a `CONFIRMED` y conserva la franja, aunque la retención haya vencido (P15) |
+  | `PENDING_PAYMENT_NO_SLOT` | `PAID_WITHOUT_SLOT` | Pasa a `PAID_WITHOUT_SLOT` (A.3) |
+  | `CONFIRMED` o `PAID_WITHOUT_SLOT` | `ALREADY_PAID` | Nada. Posible cobro doble (A.22) |
+  | `CANCELLED` | `ORDER_CANCELLED` | Nada. Se cobró un pedido cancelado (A.21) |
+  | `PENDING_PAYMENT` con la marca anotada | `SLOT_INCONSISTENT` | Nada. Quien llama no guarda el pago, deshace todo y responde con un error (D.10) |
+
+- **Al cerrarse un intento sin aprobación** (`applyClosure`): con el pedido `PENDING_PAYMENT_NO_SLOT` da `CANCELLED` (A.16); con cualquier otro estado da `UNCHANGED`.
+  - Con un pedido `PENDING_PAYMENT` que tiene la marca anotada, también da `UNCHANGED`: lo detecta el job antes de liberar (D.10).
+  - Se consideró un resultado propio para ese caso, y no se adoptó (2026-11-22).
+- **Cómo se guarda:**
+  - con actualizaciones condicionales en JPQL (D.8), que exigen la transacción de quien llama;
+  - solo cambia el estado: `no_slot_since`, la retención y los cupos de la franja no se tocan;
+  - si el cambio no toca ninguna fila, se lanza `OrderStatusConflictException` y se deshace toda la transacción, incluido el pago.
+- **Dónde se hace cumplir la máquina de estados (sección C):** en el servicio, con `OrderStatus.canTransitionTo`. La base solo exige que un pedido `PENDING_PAYMENT_NO_SLOT` tenga la marca. Todo cambio de estado tiene que pasar por el servicio.
+- **No se inicia un pago en un pedido inconsistente** (A.9 y D.10; aprobado el 2026-11-22). Si el pedido está `PENDING_PAYMENT` con la marca anotada:
+  - `reserve` lo rechaza antes de todo, incluso antes de devolver un enlace ya creado;
+  - el cliente recibe el mismo 409 que con un pedido que no se puede pagar;
+  - queda un error operativo en el log, con el código del pedido y sin datos personales.
+
+  **Límites aceptados:**
+  - un enlace de pago que el cliente ya tenía abierto sigue sirviendo en Mercado Pago; si lo paga, la aprobación da `SLOT_INCONSISTENT` y lo revisa una persona;
+  - el cliente ve "pendiente de pago" en su pedido, pero no puede pagarlo.
+
+  Los dos solo aparecen por un error de código o un cambio manual en la base. Se consideraron cancelar ese enlace (cubre solo una parte de los casos) y un mensaje propio para el cliente, y no se adoptaron.
+- **Para el paso 3:** la capa de aplicación no puede escribir en el log (`ArchitectureTest`, regla 2). Los errores operativos del aviso (D.10, A.14, A.21 y A.22) necesitan una vía propia, que se decide en el plan del paso 3, ligada a P11. Además, el pago se actualiza también con JPQL condicional, porque cada cambio del pedido hace que la transacción vuelva a leer de la base lo que tenía en memoria.
 
 **Hechos del código actual que habrá que cambiar** (revisados el 2026-11-12 en `main`, 6f46a3c; estado al 2026-11-20 en `feat/payment-foundations`, `75adb8d`, parte 1 del PR 2, fusionada en `main` (#66). Los commits citados son los del PR #66; en `main` quedaron juntos en `78b131b`):
 - `StartPaymentService.start` revisa el estado del pedido fuera de la transacción, y `PaymentAttemptService.reserve` ignora que `OrderHoldService.extendHold` no pudo extender la retención. Es la carrera del contexto.
@@ -614,18 +668,19 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
 - `PaymentAttemptService.attachCheckout` y `markFailed` guardan la fila entera con `save()`. No cumplen D.8.
   - **Resuelto (`cd67b6f`):** usan actualizaciones condicionales en JPQL (D.8).
 - No hay bloqueo de fila sobre pedidos ni sobre pagos (D.7).
-  - **En parte (`3cc37f2`):** el pedido se bloquea al iniciar un pago, con la operación pública de pedidos. **Falta** el bloqueo del pago, que usa el aviso (parte 2).
+  - **En parte (`3cc37f2`):** el pedido se bloquea al iniciar un pago, con la operación pública de pedidos. **Falta** el bloqueo del pago, que usa el aviso (parte 2, paso 3).
 - No existe la operación de liberar una franja. `ReserveSlotService` solo reserva.
   - **Sigue pendiente (PR 3, con el job).**
 - El pedido no tiene reglas de transición (sección C).
-  - **Resuelto en el dominio (`f8ae2ae`):** `OrderStatus.canTransitionTo`. Las operaciones que usa el aviso (confirmar, pasar a pagado sin franja y cancelar un pedido sin franja) llegan en la parte 2. Pasar a sin franja y cancelar un pedido pendiente llegan con el job (PR 3).
+  - **Resuelto en el dominio (`f8ae2ae`):** `OrderStatus.canTransitionTo`. Pasar a sin franja y cancelar un pedido pendiente llegan con el job (PR 3).
+  - **Resuelto en la parte 2 (`ca8054d`):** las operaciones que usa el aviso (confirmar, pasar a pagado sin franja y cancelar un pedido sin franja), en `OrderPaymentOutcomeService` (ver "El pedido ante un pago resuelto", arriba). El pedido ya lee `no_slot_since`, que antes no estaba en el código.
 - `StartPaymentService.start` marca `FAILED` ante cualquier excepción de la pasarela, incluidos los tiempos agotados. Con P6 eso es correcto (D.3); falta guardar el motivo (P5).
   - No pone dinero en riesgo: la URL de pago solo llega al cliente después de `attachCheckout`, así que nadie puede pagar un intento que no tiene referencia.
   - **Resuelto:** el motivo se guarda desde `cd67b6f`, y su clasificación (precisión de P5) está en `75adb8d`.
 - La espera por una conexión a la base es la de HikariCP por defecto (30 s), y no hay un tiempo máximo de espera de bloqueos (`lock_timeout`). Los dos pasan de los límites del aviso (D.4, P16).
-  - **Sigue pendiente (parte 2).**
+  - **Sigue pendiente (parte 2, paso 3).**
 - `MercadoPagoGateway` usa un solo cliente HTTP con 5 s de conexión y 15 s de respuesta. La consulta del aviso necesita 3 s y 8 s (D.4).
-  - **Sigue pendiente (parte 2):** el segundo cliente sirve para consultar y para cancelar (ver "El adaptador de la pasarela", arriba).
+  - **Resuelto en la parte 2 (`064b4a4`):** un segundo cliente, de 3 s y 8 s, para consultar y para cancelar (ver "El adaptador de la pasarela", arriba). Crear el cobro sigue con 5 s y 15 s.
 - **El comentario de la migración V10 no vale en un punto.** Dice que un estado desconocido del proveedor *"se guarda igual para poder alertar (A.14)"*. Contradice D.4 y A.14: con un resultado no reconocido no se guarda nada, y vale lo que dicen D.4 y A.14.
   - El comentario no se corrige: cambiar una migración ya aplicada cambia su huella, y Flyway no deja arrancar la aplicación en las bases donde ya corrió.
   - Error detectado el 2026-11-21.
