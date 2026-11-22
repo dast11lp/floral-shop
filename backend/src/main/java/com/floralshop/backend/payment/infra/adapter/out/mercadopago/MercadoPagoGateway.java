@@ -1,5 +1,6 @@
 package com.floralshop.backend.payment.infra.adapter.out.mercadopago;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.http.HttpClient;
@@ -9,29 +10,57 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.floralshop.backend.payment.application.port.out.CancelRequest;
+import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.CheckoutRequest;
 import com.floralshop.backend.payment.application.port.out.CheckoutSession;
+import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.PaymentGateway;
 import com.floralshop.backend.payment.domain.exception.PaymentGatewayException;
 import com.floralshop.backend.payment.domain.model.PaymentMethod;
 
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
 // Adaptador de Mercado Pago: Checkout Pro vía la API de Orders (ADR 0003 y 0014).
 // Crea una "order" y devuelve su checkout_url, la página de Mercado Pago donde paga el cliente.
+// También consulta su estado (ADR 0016, D.4) y pide cancelarla (A.13, A.21 y P13).
 // Capa anticorrupción: el vocabulario de Mercado Pago (order, not_allowed_types...) no sale de esta clase.
 // La credencial nunca se escribe en el log ni sale en una respuesta.
 @Component
 class MercadoPagoGateway implements PaymentGateway {
 
     static final String PROVIDER = "mercadopago";
+
+    private static final Logger log = LoggerFactory.getLogger(MercadoPagoGateway.class);
+
+    // Los tiempos de consultar y de cancelar (ADR 0016, D.4 y A.21). La consulta cabe en los 22 segundos del aviso;
+    // la consulta más la cancelación de A.21 pueden pasarse en el peor caso, y eso está aceptado (D.4, excepción
+    // del 2026-11-21). Crear el cobro sigue con 5 s y 15 s.
+    static final Duration STATUS_CONNECT_TIMEOUT = Duration.ofSeconds(3);
+    static final Duration STATUS_READ_TIMEOUT = Duration.ofSeconds(8);
+
+    // Los montos con decimales se leen exactos, sin pasar por double.
+    private static final JsonMapper JSON = JsonMapper.builder()
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .build();
 
     // Qué tipos de Mercado Pago se excluyen para que el cliente solo vea el medio que eligió.
     // Los tipos salen de GET /v1/payment_methods de la cuenta, y Mercado Pago aceptó las dos listas
@@ -43,20 +72,40 @@ class MercadoPagoGateway implements PaymentGateway {
 
     private final MercadoPagoProperties properties;
     private final Clock clock;
-    private final RestClient http;
+    private final MercadoPagoOrderTranslator translator;
+    private final Duration statusConnectTimeout;
+    private final Duration statusReadTimeout;
+    // Un cliente para crear el cobro y otro, con tiempos más cortos, para consultarlo y cancelarlo.
+    private final RestClient creationHttp;
+    private final RestClient statusHttp;
 
+    @Autowired
     MercadoPagoGateway(MercadoPagoProperties properties, Clock clock) {
+        this(properties, clock, STATUS_CONNECT_TIMEOUT, STATUS_READ_TIMEOUT);
+    }
+
+    // Las pruebas usan tiempos cortos para probar el tiempo agotado sin esperar 8 segundos.
+    MercadoPagoGateway(MercadoPagoProperties properties, Clock clock, Duration statusConnectTimeout,
+                       Duration statusReadTimeout) {
         this.properties = properties;
         this.clock = clock;
-        // HTTP/1.1 y tiempos máximos: si Mercado Pago no responde, el cliente recibe un error en segundos,
-        // sin dejar la petición colgada. (Con HTTP/2 sin TLS, el cliente de Java falla contra WireMock.)
+        this.translator = new MercadoPagoOrderTranslator(clock);
+        this.statusConnectTimeout = statusConnectTimeout;
+        this.statusReadTimeout = statusReadTimeout;
+        this.creationHttp = restClient(properties.baseUrl(), Duration.ofSeconds(5), Duration.ofSeconds(15));
+        this.statusHttp = restClient(properties.baseUrl(), statusConnectTimeout, statusReadTimeout);
+    }
+
+    // HTTP/1.1 y tiempos máximos: si Mercado Pago no responde, se sabe en segundos, sin dejar la petición colgada.
+    // (Con HTTP/2 sin TLS, el cliente de Java falla contra WireMock.)
+    private static RestClient restClient(String baseUrl, Duration connectTimeout, Duration readTimeout) {
         HttpClient client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(5))
+                .connectTimeout(connectTimeout)
                 .build();
         JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(client);
-        factory.setReadTimeout(Duration.ofSeconds(15));
-        this.http = RestClient.builder().baseUrl(properties.baseUrl()).requestFactory(factory).build();
+        factory.setReadTimeout(readTimeout);
+        return RestClient.builder().baseUrl(baseUrl).requestFactory(factory).build();
     }
 
     @Override
@@ -95,7 +144,7 @@ class MercadoPagoGateway implements PaymentGateway {
         // que ya pasó, y el job espera un margen después del vencimiento (ADR 0016, A.19).
         Instant expiresAt = clock.instant().plus(properties.checkoutExpiration());
         try {
-            OrderResponse response = http.post()
+            OrderResponse response = creationHttp.post()
                     .uri("/v1/orders")
                     .header("Authorization", "Bearer " + properties.accessToken())
                     // Una llave por intento de pago: si la misma petición se repite por un fallo de red,
@@ -111,13 +160,167 @@ class MercadoPagoGateway implements PaymentGateway {
             return new CheckoutSession(response.id(), response.checkoutUrl(), expiresAt);
         } catch (HttpClientErrorException ex) {
             // Un 4xx no basta para saber que la order no existe: ver surelyNotCreated (ADR 0016, P5).
+            // Como en la consulta: el HTTP y los códigos escapados; sin el cuerpo y sin la excepción original
+            // como causa, porque su mensaje lleva el cuerpo (revisión del 2026-11-22).
             List<String> codes = errorCodes(ex);
             boolean rejected = surelyNotCreated(ex.getStatusCode().value(), codes);
             throw new PaymentGatewayException((rejected ? "Mercado Pago rechazó el cobro: "
-                    : "Mercado Pago no confirmó si creó el cobro: ") + ex.getStatusCode() + " " + codes, ex, rejected);
+                    : "Mercado Pago no confirmó si creó el cobro: ") + "HTTP " + ex.getStatusCode().value()
+                    + ", códigos " + LogSafe.texts(codes), null, rejected);
+        } catch (RestClientResponseException ex) {
+            // Un 5xx: no sabemos si lo creó (D.3). Tampoco aquí va el cuerpo.
+            throw new PaymentGatewayException("Mercado Pago no pudo crear el cobro: HTTP " + ex.getStatusCode().value()
+                    + ", códigos " + LogSafe.texts(errorCodes(ex)), null);
         } catch (RestClientException ex) {
-            // No respondió, se agotó el tiempo o un 5xx: no sabemos si lo creó (D.3).
-            throw new PaymentGatewayException("Mercado Pago no pudo crear el cobro: " + ex.getMessage(), ex);
+            // No respondió, se agotó el tiempo, o la respuesta no se pudo leer: no sabemos si lo creó (D.3).
+            throw noAnswer("Mercado Pago no pudo crear el cobro", ex);
+        }
+    }
+
+    // "No respondió", con la causa de red si la hay (por ejemplo, "HttpTimeoutException: request timed out" o
+    // "ConnectException"), para distinguir un tiempo agotado de una conexión rechazada.
+    // Solo se muestra el mensaje, y solo se encadena la excepción, si la causa es de red: un IOException del propio
+    // Java (java.* o javax.net.*). Un error al leer el JSON puede citar un trozo del cuerpo, y el cuerpo nunca va
+    // al log (revisión del 2026-11-22). En Jackson 2 esos errores también son IOException; por eso se mira el
+    // paquete y no solo el tipo.
+    private static PaymentGatewayException noAnswer(String what, RestClientException ex) {
+        // Con un tope de vueltas: una cadena de causas en círculo no puede dejar esto girando sin fin.
+        Throwable root = ex;
+        for (int depth = 0; depth < 20 && root.getCause() != null && root.getCause() != root; depth++) {
+            root = root.getCause();
+        }
+        String type = root.getClass().getName();
+        if (root instanceof IOException && (type.startsWith("java.") || type.startsWith("javax.net."))) {
+            String detail = root.getClass().getSimpleName()
+                    + (root.getMessage() == null ? "" : ": " + root.getMessage());
+            return new PaymentGatewayException(what + ": " + LogSafe.text(detail), ex);
+        }
+        return new PaymentGatewayException(what + ": " + root.getClass().getSimpleName(), null);
+    }
+
+    // GET /v1/orders/{id} (ADR 0016, F, "El adaptador de la pasarela", puntos 1, 2 y 4).
+    // Solo se traduce un 200 en JSON, con el mismo id que se pidió. Todo lo demás es como no haber respondido:
+    // se lanza PaymentGatewayException con el HTTP, los códigos de error y la referencia; nunca el cuerpo.
+    // Dentro de ese 200, nada lanza: lo resuelve el traductor (UNRECOGNIZED o la marca de A.22).
+    @Override
+    public GatewayStatus queryStatus(String providerReference) {
+        if (providerReference == null || providerReference.isBlank()) {
+            throw new IllegalArgumentException("La referencia del cobro es obligatoria");
+        }
+        String reference = LogSafe.text(providerReference);
+        ResponseEntity<String> response;
+        try {
+            response = statusHttp.get()
+                    .uri("/v1/orders/{id}", providerReference)
+                    .header("Authorization", "Bearer " + properties.accessToken())
+                    .retrieve()
+                    .toEntity(String.class);
+        } catch (RestClientResponseException ex) {
+            // Sin la excepción original como causa: su mensaje lleva el cuerpo de la respuesta.
+            throw new PaymentGatewayException("Mercado Pago respondió HTTP " + ex.getStatusCode().value()
+                    + " a la consulta del cobro " + reference + ", códigos " + LogSafe.texts(errorCodes(ex)), null);
+        } catch (RestClientException ex) {
+            // No respondió: tiempo agotado o conexión cortada.
+            throw noAnswer("Mercado Pago no respondió a la consulta del cobro " + reference, ex);
+        }
+        if (response.getStatusCode().value() != 200) {
+            throw new PaymentGatewayException("Mercado Pago respondió HTTP " + response.getStatusCode().value()
+                    + " a la consulta del cobro " + reference + " (solo se acepta 200)", null);
+        }
+        JsonNode order = readJson(response.getBody());
+        if (order == null || !order.isObject()) {
+            throw new PaymentGatewayException("Mercado Pago respondió 200 a la consulta del cobro " + reference
+                    + " con un cuerpo que no es un objeto JSON", null);
+        }
+        JsonNode id = order.get("id");
+        if (id == null || !id.isString() || !providerReference.equals(id.stringValue())) {
+            throw new PaymentGatewayException("Mercado Pago respondió 200 a la consulta del cobro " + reference
+                    + " con otro id o sin id", null);
+        }
+
+        MercadoPagoOrderTranslator.Translation translation = translator.translate(order);
+        if (translation.problem() != null) {
+            // El detalle con el vocabulario de Mercado Pago. El error operativo con el pedido y el pago lo escribe
+            // quien consulta. Los valores, recortados y escapados (punto 1).
+            GatewayStatus status = translation.status();
+            log.warn("Consulta a Mercado Pago del cobro {}: resultado {}, {} (estado: {}, detalle: {})",
+                    reference, status.outcome(), translation.problem(),
+                    LogSafe.text(status.providerStatus()), LogSafe.text(status.providerStatusDetail()));
+        }
+        return translation.status();
+    }
+
+    // El largo máximo de X-Idempotency-Key según la referencia de Mercado Pago.
+    static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+
+    // POST /v1/orders/{id}/cancel (ADR 0016, F, "El adaptador de la pasarela", puntos 3 y 5).
+    // Nunca lanza por culpa de Mercado Pago: el resultado lo dice, y solo CANCELLED confirma.
+    // La llave es nueva en cada llamada: un reintento es una cancelación nueva (A.13). La línea de log de cada
+    // cancelación la escribe quien la pide, que sabe por qué.
+    @Override
+    public CancelResult cancelCheckout(CancelRequest request) {
+        String key = "cancel-" + request.orderPublicCode() + "-" + request.paymentId() + "-" + UUID.randomUUID();
+        if (key.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new IllegalArgumentException("La llave de la cancelación pasa de "
+                    + MAX_IDEMPOTENCY_KEY_LENGTH + " caracteres");
+        }
+        try {
+            ResponseEntity<String> response = statusHttp.post()
+                    .uri("/v1/orders/{id}/cancel", request.providerReference())
+                    .header("Authorization", "Bearer " + properties.accessToken())
+                    .header("X-Idempotency-Key", key)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .retrieve()
+                    .toEntity(String.class);
+            int http = response.getStatusCode().value();
+            boolean cancelled = http == 200
+                    && isCanceledOrder(readJson(response.getBody()), request.providerReference());
+            return new CancelResult(cancelled ? CancelResult.Outcome.CANCELLED : CancelResult.Outcome.UNCONFIRMED,
+                    key, http, List.of());
+        } catch (RestClientResponseException ex) {
+            int http = ex.getStatusCode().value();
+            List<String> codes = errorCodes(ex);
+            return new CancelResult(cancelOutcome(http, codes), key, http, LogSafe.texts(codes));
+        } catch (RestClientException ex) {
+            // No respondió: tiempo agotado o conexión cortada. No sabemos si se canceló.
+            return new CancelResult(CancelResult.Outcome.UNCONFIRMED, key, null, List.of());
+        }
+    }
+
+    // Un 200 solo confirma si el cuerpo se puede leer, es la misma order y quedó canceled / canceled.
+    private static boolean isCanceledOrder(JsonNode order, String providerReference) {
+        return order != null && order.isObject()
+                && textIs(order.get("id"), providerReference)
+                && textIs(order.get("status"), "canceled")
+                && textIs(order.get("status_detail"), "canceled");
+    }
+
+    private static boolean textIs(JsonNode node, String expected) {
+        return node != null && node.isString() && expected.equals(node.stringValue());
+    }
+
+    // Con la misma regla que al crear: el HTTP es 409, hay al menos un código y TODOS son el esperado.
+    // Una mezcla o un código desconocido no confirma nada.
+    static CancelResult.Outcome cancelOutcome(int status, List<String> codes) {
+        if (status == 409 && !codes.isEmpty()) {
+            if (codes.stream().allMatch("order_already_canceled"::equals)) {
+                return CancelResult.Outcome.ALREADY_CLOSED; // cancelada antes o vencida (ADR 0016, H)
+            }
+            if (codes.stream().allMatch("cannot_cancel_order"::equals)) {
+                return CancelResult.Outcome.NOT_CANCELLABLE; // por ejemplo, ya pagada
+            }
+        }
+        return CancelResult.Outcome.UNCONFIRMED;
+    }
+
+    private static JsonNode readJson(String body) {
+        if (body == null) {
+            return null;
+        }
+        try {
+            return JSON.readTree(body);
+        } catch (JacksonException unreadable) {
+            return null;
         }
     }
 
@@ -146,7 +349,7 @@ class MercadoPagoGateway implements PaymentGateway {
 
     // Los códigos de la respuesta de error: {"errors": [{"code": "...", "message": "..."}]}.
     // Si el cuerpo está vacío o no se puede leer, no hay códigos, y eso nunca lleva a "rechazada".
-    private static List<String> errorCodes(HttpClientErrorException ex) {
+    private static List<String> errorCodes(RestClientResponseException ex) {
         try {
             ErrorResponse body = ex.getResponseBodyAs(ErrorResponse.class);
             if (body == null || body.errors() == null) {
@@ -162,6 +365,14 @@ class MercadoPagoGateway implements PaymentGateway {
     // Comprobado en el sandbox el 2026-11-12. Si el monto tuviera centavos, es un error: se avisa en vez de redondear.
     static String pesos(BigDecimal amount) {
         return amount.setScale(0, RoundingMode.UNNECESSARY).toPlainString();
+    }
+
+    Duration statusConnectTimeout() {
+        return statusConnectTimeout;
+    }
+
+    Duration statusReadTimeout() {
+        return statusReadTimeout;
     }
 
     // Solo los campos que se usan de la respuesta de POST /v1/orders.
