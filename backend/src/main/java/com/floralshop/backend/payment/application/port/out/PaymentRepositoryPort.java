@@ -55,7 +55,8 @@ public interface PaymentRepositoryPort {
 
     // A PAID, solo si el pago sigue en `expected` y tiene referencia: PENDING, o un intento cerrado (EXPIRED,
     // CANCELLED o FAILED) que la pasarela aprobó después (A.21). Solo con APPROVED, con o sin la marca de A.22.
-    // resolvedAt es la hora de la aprobación, también en A.21: reemplaza la del cierre (decisión del 2026-11-22).
+    // resolvedAt es la hora en que se procesa la aprobación (la pasarela no la informa), también en A.21: reemplaza
+    // la del cierre (decisiones del 2026-11-22).
     boolean markPaidIf(long paymentId, PaymentStatus expected, GatewayStatus status, Instant resolvedAt);
 
     // PENDING → EXPIRED o CANCELLED, según el resultado (EXPIRED o CANCELLED): quien llama no elige el estado.

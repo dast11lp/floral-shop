@@ -9,6 +9,7 @@ import org.springframework.context.annotation.Configuration;
 
 import com.floralshop.backend.ordering.application.service.OrderHoldService;
 import com.floralshop.backend.ordering.application.service.OrderLockService;
+import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService;
 import com.floralshop.backend.payment.application.port.out.PaymentGateway;
 import com.floralshop.backend.payment.application.port.out.PaymentMethodPolicyRepositoryPort;
 import com.floralshop.backend.payment.application.port.out.PaymentRepositoryPort;
@@ -16,6 +17,7 @@ import com.floralshop.backend.payment.application.port.out.PaymentSettingsReposi
 import com.floralshop.backend.payment.application.service.PaymentAttemptService;
 import com.floralshop.backend.payment.application.service.PaymentGatewayRegistry;
 import com.floralshop.backend.payment.application.service.PaymentOptionsService;
+import com.floralshop.backend.payment.application.service.PaymentResolutionService;
 import com.floralshop.backend.payment.application.service.StartPaymentService;
 import com.floralshop.backend.payment.infra.adapter.out.mercadopago.MercadoPagoProperties;
 
@@ -49,6 +51,17 @@ class PaymentBeanConfig {
         properties.requireLongerThan(mercadoPago.longestCreationWait());
         return new TransactionalPaymentAttemptService(payments, settings, orderLocks, holds, clock,
                 properties.creationGrace());
+    }
+
+    // La transacción corta que resuelve un pago con lo que informó la pasarela (ADR 0016, D.4), con la espera máxima
+    // de cada bloqueo (payment.resolution.lock-timeout).
+    @Bean
+    PaymentResolutionService paymentResolutionService(OrderLockService orderLocks,
+                                                      OrderPaymentOutcomeService orderOutcomes,
+                                                      PaymentRepositoryPort payments, Clock clock,
+                                                      PaymentResolutionProperties properties) {
+        return new TransactionalPaymentResolutionService(orderLocks, orderOutcomes, payments, clock,
+                properties.lockTimeout());
     }
 
     // Sin transacción propia: coordina los pasos, y la llamada a la pasarela queda fuera de toda transacción.
