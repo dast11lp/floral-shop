@@ -3,6 +3,7 @@ package com.floralshop.backend.payment.infra.adapter.out.persistence;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 import jakarta.persistence.EntityManager;
@@ -15,6 +16,8 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.floralshop.backend.payment.application.port.out.GatewayStatus;
+import com.floralshop.backend.payment.application.port.out.GatewayStatus.Outcome;
 import com.floralshop.backend.payment.application.port.out.PaymentRepositoryPort;
 import com.floralshop.backend.payment.domain.exception.PaymentAlreadyInProgressException;
 import com.floralshop.backend.payment.domain.exception.PaymentLockTimeoutException;
@@ -115,6 +118,59 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort {
     public boolean markFailedIfPending(long paymentId, PaymentStatusReason reason, Instant resolvedAt) {
         return jpa.closeIf(paymentId, PaymentStatusColumn.PENDING, PaymentStatusColumn.FAILED,
                 PaymentStatusReasonColumn.valueOf(reason.name()), resolvedAt) == 1;
+    }
+
+    // Las cuatro operaciones de D.4 (ver PaymentRepositoryPort). Primero revisan el resultado, antes de tocar la base:
+    // así un UNRECOGNIZED nunca llega a una sentencia, aunque quien llama se equivoque (la primera barrera es que el
+    // aviso no abre la transacción con él). Los mensajes no incluyen los valores del proveedor.
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean markPaidIf(long paymentId, PaymentStatus expected, GatewayStatus status, Instant resolvedAt) {
+        requireOutcome(status, Outcome.APPROVED);
+        Objects.requireNonNull(expected, "El estado esperado es obligatorio");
+        Objects.requireNonNull(resolvedAt, "La hora es obligatoria");
+        if (!expected.canTransitionTo(PaymentStatus.PAID)) {
+            throw new IllegalArgumentException("Un pago " + expected + " no puede pasar a PAID");
+        }
+        return jpa.resolveIf(paymentId, PaymentStatusColumn.valueOf(expected.name()), PaymentStatusColumn.PAID,
+                status.providerStatus(), status.providerStatusDetail(), resolvedAt) == 1;
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean closeIfPending(long paymentId, GatewayStatus status, Instant resolvedAt) {
+        requireOutcome(status, Outcome.EXPIRED, Outcome.CANCELLED);
+        Objects.requireNonNull(resolvedAt, "La hora es obligatoria");
+        PaymentStatusColumn next = status.outcome() == Outcome.EXPIRED
+                ? PaymentStatusColumn.EXPIRED : PaymentStatusColumn.CANCELLED;
+        return jpa.resolveIf(paymentId, PaymentStatusColumn.PENDING, next, status.providerStatus(),
+                status.providerStatusDetail(), resolvedAt) == 1;
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean markRefundedIfPaid(long paymentId, GatewayStatus status) {
+        requireOutcome(status, Outcome.REFUNDED);
+        return jpa.refundIf(paymentId, PaymentStatusColumn.PAID, PaymentStatusColumn.REFUNDED,
+                status.providerStatus(), status.providerStatusDetail()) == 1;
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean recordProviderStatusIfPending(long paymentId, GatewayStatus status) {
+        requireOutcome(status, Outcome.UNCHANGED);
+        return jpa.recordProviderStatusIf(paymentId, PaymentStatusColumn.PENDING, status.providerStatus(),
+                status.providerStatusDetail()) == 1;
+    }
+
+    private static void requireOutcome(GatewayStatus status, Outcome... allowed) {
+        Objects.requireNonNull(status, "El resultado de la pasarela es obligatorio");
+        for (Outcome outcome : allowed) {
+            if (status.outcome() == outcome) {
+                return;
+            }
+        }
+        throw new IllegalArgumentException("Esta operación no acepta un resultado " + status.outcome());
     }
 
     private static PaymentJpaEntity toEntity(Payment p) {
