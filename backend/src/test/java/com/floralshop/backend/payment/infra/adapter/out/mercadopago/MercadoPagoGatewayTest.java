@@ -54,9 +54,23 @@ class MercadoPagoGatewayTest {
 
     private static final Instant NOW = Instant.parse("2026-11-20T15:00:00Z");
 
+    // Con los tiempos reales de application.yaml: crear 5 s y 15 s; consultar y cancelar 3 s y 8 s (D.4).
     private MercadoPagoGateway gateway(String accessToken) {
+        return gateway(accessToken, Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(3),
+                Duration.ofSeconds(8));
+    }
+
+    private MercadoPagoGateway gateway(String accessToken, Duration creationConnect, Duration creationRead,
+                                       Duration statusConnect, Duration statusRead) {
         return new MercadoPagoGateway(new MercadoPagoProperties(accessToken, mercadoPago.baseUrl(),
-                "http://localhost:3000/pago/resultado", Duration.ofMinutes(15)), Clock.fixed(NOW, ZoneOffset.UTC));
+                "http://localhost:3000/pago/resultado", Duration.ofMinutes(15), creationConnect, creationRead,
+                statusConnect, statusRead), Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    // Con tiempos cortos al consultar y cancelar, para no esperar los 8 segundos reales.
+    private MercadoPagoGateway gatewayWithShortStatusTimeouts() {
+        return gateway("APP_USR-123", Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofMillis(500),
+                Duration.ofMillis(500));
     }
 
     private static CheckoutRequest card(String amount) {
@@ -382,9 +396,7 @@ class MercadoPagoGatewayTest {
     void aSlowAnswerWhileQueryingIsNoAnswer() {
         mercadoPago.stubFor(get("/v1/orders/" + REFERENCE).willReturn(okJson(approvedOrder(REFERENCE))
                 .withFixedDelay(1500)));
-        MercadoPagoGateway gateway = new MercadoPagoGateway(new MercadoPagoProperties("APP_USR-123",
-                mercadoPago.baseUrl(), "http://localhost:3000/pago/resultado", Duration.ofMinutes(15)),
-                Clock.fixed(NOW, ZoneOffset.UTC), Duration.ofMillis(500), Duration.ofMillis(500));
+        MercadoPagoGateway gateway = gatewayWithShortStatusTimeouts();
 
         // El mensaje dice que fue un tiempo agotado, no solo "no respondió" (revisión del 2026-11-22).
         assertThatThrownBy(() -> gateway.queryStatus(REFERENCE))
@@ -398,22 +410,44 @@ class MercadoPagoGatewayTest {
     void aBodyThatArrivesSlowlyWhileQueryingIsNoAnswer() {
         mercadoPago.stubFor(get("/v1/orders/" + REFERENCE).willReturn(okJson(approvedOrder(REFERENCE))
                 .withChunkedDribbleDelay(10, 3000)));
-        MercadoPagoGateway gateway = new MercadoPagoGateway(new MercadoPagoProperties("APP_USR-123",
-                mercadoPago.baseUrl(), "http://localhost:3000/pago/resultado", Duration.ofMinutes(15)),
-                Clock.fixed(NOW, ZoneOffset.UTC), Duration.ofMillis(500), Duration.ofMillis(500));
+        MercadoPagoGateway gateway = gatewayWithShortStatusTimeouts();
 
         long start = System.nanoTime();
         assertThatThrownBy(() -> gateway.queryStatus(REFERENCE)).isInstanceOf(PaymentGatewayException.class);
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(2000));
     }
 
-    // Los tiempos reales de consultar (D.4 y A.21): 3 s para conectar y 8 s para responder.
+    // Crear el cobro usa sus propios tiempos de la configuración, no los de consultar (D.4). Con tiempos cortos al
+    // crear y largos al consultar, una respuesta lenta al crear se corta igual. Que los valores de application.yaml
+    // sean 5 s y 15 s lo comprueba PaymentTimeoutSettingsIntegrationTest.
     @Test
-    void theStatusClientUsesThreeAndEightSeconds() {
-        MercadoPagoGateway gateway = gateway("APP_USR-123");
+    void aSlowAnswerWhileCreatingIsUnconfirmed() {
+        mercadoPago.stubFor(post("/v1/orders").willReturn(okJson("{\"id\": \"ORDTST01ABC\", "
+                + "\"checkout_url\": \"https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=x\"}")
+                .withFixedDelay(1500)));
+        MercadoPagoGateway gateway = gateway("APP_USR-123", Duration.ofMillis(500), Duration.ofMillis(500),
+                Duration.ofSeconds(3), Duration.ofSeconds(8));
 
-        assertThat(gateway.statusConnectTimeout()).isEqualTo(Duration.ofSeconds(3));
-        assertThat(gateway.statusReadTimeout()).isEqualTo(Duration.ofSeconds(8));
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> gateway.createCheckout(card("145000")))
+                .isInstanceOfSatisfying(PaymentGatewayException.class, ex -> assertThat(ex.rejected()).isFalse());
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1400));
+    }
+
+    // La gracia de un intento a medio crear se compara con conectar + responder (D.3). Para que esa suma sea de
+    // verdad lo más que se espera, el límite tiene que cubrir también un cuerpo que llega gota a gota.
+    @Test
+    void aBodyThatArrivesSlowlyWhileCreatingIsCutWithinTheLimit() {
+        mercadoPago.stubFor(post("/v1/orders").willReturn(okJson("{\"id\": \"ORDTST01ABC\", "
+                + "\"checkout_url\": \"https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=x\"}")
+                .withChunkedDribbleDelay(10, 3000)));
+        MercadoPagoGateway gateway = gateway("APP_USR-123", Duration.ofMillis(500), Duration.ofMillis(500),
+                Duration.ofSeconds(3), Duration.ofSeconds(8));
+
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> gateway.createCheckout(card("145000")))
+                .isInstanceOfSatisfying(PaymentGatewayException.class, ex -> assertThat(ex.rejected()).isFalse());
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(2000));
     }
 
     // La referencia va codificada en la ruta: una "/" o un "?" no pueden llevar la consulta a otra ruta de la API.
@@ -595,9 +629,7 @@ class MercadoPagoGatewayTest {
     void aSlowAnswerWhileCancellingIsUnconfirmedWithoutThrowing() {
         mercadoPago.stubFor(post(CANCEL_PATH).willReturn(okJson(orderIn(REFERENCE, "canceled", "canceled"))
                 .withFixedDelay(1500)));
-        MercadoPagoGateway gateway = new MercadoPagoGateway(new MercadoPagoProperties("APP_USR-123",
-                mercadoPago.baseUrl(), "http://localhost:3000/pago/resultado", Duration.ofMinutes(15)),
-                Clock.fixed(NOW, ZoneOffset.UTC), Duration.ofMillis(500), Duration.ofMillis(500));
+        MercadoPagoGateway gateway = gatewayWithShortStatusTimeouts();
 
         CancelResult result = gateway.cancelCheckout(CANCEL);
 

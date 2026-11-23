@@ -1,5 +1,6 @@
 package com.floralshop.backend.payment.application.port.out;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -11,6 +12,13 @@ public interface PaymentRepositoryPort {
 
     // Guarda un pago nuevo y devuelve la versión guardada (con id).
     Payment save(Payment payment);
+
+    // El pago con candado (SELECT ... FOR UPDATE), esperando como máximo maxWait (de 1 ms en adelante) si otro
+    // proceso lo tiene (ADR 0016, D.4 y D.7). Se toma DESPUÉS del candado del pedido: pedido → pago. Exige una
+    // transacción abierta. Devuelve el estado actual de la base, aunque el pago ya se hubiera leído antes en la misma
+    // transacción ("Cuidado con Hibernate", ADR 0016, F). Si la espera se agota, lanza PaymentLockTimeoutException, y la transacción de quien
+    // llama tiene que deshacerse.
+    Optional<Payment> findByIdForUpdate(long paymentId, Duration maxWait);
 
     // El pago pendiente del pedido, si lo hay. Nunca hay más de uno (índice único en la tabla).
     Optional<Payment> findPendingByOrderId(long orderId);

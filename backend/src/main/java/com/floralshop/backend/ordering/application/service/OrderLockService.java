@@ -1,5 +1,6 @@
 package com.floralshop.backend.ordering.application.service;
 
+import java.time.Duration;
 import java.util.UUID;
 
 import com.floralshop.backend.ordering.application.port.out.OrderRepositoryPort;
@@ -22,5 +23,15 @@ public class OrderLockService {
     // Sin una transacción abierta falla: un candado que se suelta al instante no protege nada.
     public Order lockByPublicCode(UUID publicCode) {
         return orders.findByPublicCodeForUpdate(publicCode).orElseThrow(() -> new OrderNotFoundException(publicCode));
+    }
+
+    // El mismo candado, por el id interno (el que guarda un pago), con una espera máxima (ADR 0016, D.4): lo usa
+    // quien resuelve un pago con lo que informa la pasarela (el aviso y, más adelante, la conciliación), que no
+    // puede esperar sin límite. Sin transacción falla. A diferencia de lockByPublicCode, no hace falta que sea la
+    // primera lectura del pedido: después de bloquear vuelve a leerlo de la base (reforzado el 2026-11-22). maxWait tiene que ser de al menos 1 ms (lo revisa el adaptador: en JPA,
+    // 0 significa "no esperar"). Si la espera se agota, sale OrderLockTimeoutException y quien llama deshace su
+    // transacción.
+    public Order lockById(long orderId, Duration maxWait) {
+        return orders.findByIdForUpdate(orderId, maxWait).orElseThrow(() -> new OrderNotFoundException(orderId));
     }
 }

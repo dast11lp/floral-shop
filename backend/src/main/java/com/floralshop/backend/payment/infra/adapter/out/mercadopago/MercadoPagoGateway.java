@@ -14,7 +14,6 @@ import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -51,12 +50,6 @@ class MercadoPagoGateway implements PaymentGateway {
 
     private static final Logger log = LoggerFactory.getLogger(MercadoPagoGateway.class);
 
-    // Los tiempos de consultar y de cancelar (ADR 0016, D.4 y A.21). La consulta cabe en los 22 segundos del aviso;
-    // la consulta más la cancelación de A.21 pueden pasarse en el peor caso, y eso está aceptado (D.4, excepción
-    // del 2026-11-21). Crear el cobro sigue con 5 s y 15 s.
-    static final Duration STATUS_CONNECT_TIMEOUT = Duration.ofSeconds(3);
-    static final Duration STATUS_READ_TIMEOUT = Duration.ofSeconds(8);
-
     // Los montos con decimales se leen exactos, sin pasar por double.
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
@@ -73,27 +66,21 @@ class MercadoPagoGateway implements PaymentGateway {
     private final MercadoPagoProperties properties;
     private final Clock clock;
     private final MercadoPagoOrderTranslator translator;
-    private final Duration statusConnectTimeout;
-    private final Duration statusReadTimeout;
-    // Un cliente para crear el cobro y otro, con tiempos más cortos, para consultarlo y cancelarlo.
+    // Un cliente para crear el cobro y otro, con tiempos más cortos, para consultarlo y cancelarlo (ADR 0016, D.4
+    // y A.21). Los tiempos vienen de la configuración. La consulta cabe en los 22 segundos del aviso; la consulta
+    // más la cancelación de A.21 pueden pasarse en el peor caso, y eso está aceptado (D.4, excepción del
+    // 2026-11-21).
     private final RestClient creationHttp;
     private final RestClient statusHttp;
 
-    @Autowired
     MercadoPagoGateway(MercadoPagoProperties properties, Clock clock) {
-        this(properties, clock, STATUS_CONNECT_TIMEOUT, STATUS_READ_TIMEOUT);
-    }
-
-    // Las pruebas usan tiempos cortos para probar el tiempo agotado sin esperar 8 segundos.
-    MercadoPagoGateway(MercadoPagoProperties properties, Clock clock, Duration statusConnectTimeout,
-                       Duration statusReadTimeout) {
         this.properties = properties;
         this.clock = clock;
         this.translator = new MercadoPagoOrderTranslator(clock);
-        this.statusConnectTimeout = statusConnectTimeout;
-        this.statusReadTimeout = statusReadTimeout;
-        this.creationHttp = restClient(properties.baseUrl(), Duration.ofSeconds(5), Duration.ofSeconds(15));
-        this.statusHttp = restClient(properties.baseUrl(), statusConnectTimeout, statusReadTimeout);
+        this.creationHttp = restClient(properties.baseUrl(), properties.creationConnectTimeout(),
+                properties.creationReadTimeout());
+        this.statusHttp = restClient(properties.baseUrl(), properties.statusConnectTimeout(),
+                properties.statusReadTimeout());
     }
 
     // HTTP/1.1 y tiempos máximos: si Mercado Pago no responde, se sabe en segundos, sin dejar la petición colgada.
@@ -365,14 +352,6 @@ class MercadoPagoGateway implements PaymentGateway {
     // Comprobado en el sandbox el 2026-11-12. Si el monto tuviera centavos, es un error: se avisa en vez de redondear.
     static String pesos(BigDecimal amount) {
         return amount.setScale(0, RoundingMode.UNNECESSARY).toPlainString();
-    }
-
-    Duration statusConnectTimeout() {
-        return statusConnectTimeout;
-    }
-
-    Duration statusReadTimeout() {
-        return statusReadTimeout;
     }
 
     // Solo los campos que se usan de la respuesta de POST /v1/orders.

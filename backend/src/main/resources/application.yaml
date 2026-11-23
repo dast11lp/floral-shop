@@ -8,6 +8,13 @@ spring:
     properties:
       hibernate:
         default_batch_fetch_size: 100
+  datasource:
+    hikari:
+      # Cuánto se espera, como máximo, una conexión libre del grupo, para toda la aplicación (ADR 0016, D.4).
+      # Así el aviso de Mercado Pago responde 503 a tiempo en vez de esperar los 30 s por defecto. Hikari usa el
+      # mismo valor como tiempo máximo para abrir una conexión nueva con PostgreSQL. Su efecto en el resto de la
+      # aplicación se mide en las pruebas de carga (pendiente 56). En milisegundos: Hikari no acepta "3s".
+      connection-timeout: 3000
 springdoc:
   api-docs:
     enabled: false
@@ -19,8 +26,13 @@ springdoc:
 payment:
   attempt:
     # Cuánto se espera a un intento sin enlace antes de cerrarlo como "a medio crear" (ADR 0016, D.3).
-    # Tiene que ser mayor que la espera máxima con Mercado Pago (5 s + 15 s); si no, la aplicación no arranca.
+    # Tiene que ser mayor que la espera máxima al crear el cobro (creation-connect-timeout + creation-read-timeout
+    # de Mercado Pago); si no, la aplicación no arranca.
     creation-grace: PT1M
+  resolution:
+    # Cuánto se espera, como máximo, el bloqueo del pedido y el del pago al resolver un pago con lo que informa la
+    # pasarela: el aviso y, más adelante, la conciliación (ADR 0016, D.4 y A.17). Debe ser de al menos 1 ms.
+    lock-timeout: 5s
   mercadopago:
     access-token: ${MERCADOPAGO_ACCESS_TOKEN:}
     base-url: https://api.mercadopago.com
@@ -28,3 +40,9 @@ payment:
     return-url: ${PAYMENT_RETURN_URL:http://localhost:3000/pago/resultado}
     # Cuánto vive el cobro en Mercado Pago (ADR 0013, punto 5: 15 minutos para empezar a pagar).
     checkout-expiration: PT15M
+    # Tiempos máximos con la pasarela (ADR 0016, D.4). Crear el cobro: ahí espera el cliente.
+    creation-connect-timeout: 5s
+    creation-read-timeout: 15s
+    # Consultar y cancelar: el aviso tiene que responder dentro de los 22 segundos de Mercado Pago.
+    status-connect-timeout: 3s
+    status-read-timeout: 8s

@@ -1,5 +1,6 @@
 package com.floralshop.backend.ordering.application.port.out;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -18,6 +19,12 @@ public interface OrderRepositoryPort {
     // El pedido con candado (SELECT ... FOR UPDATE) hasta que termine la transacción de quien lo pide.
     // Exige una transacción abierta (ADR 0016, D.7).
     Optional<Order> findByPublicCodeForUpdate(UUID publicCode);
+
+    // El pedido con candado, por su id, esperando como máximo maxWait (de 1 ms en adelante) si otro proceso lo tiene
+    // (ADR 0016, D.4 y D.7). Exige una transacción abierta. Devuelve el estado actual de la base, aunque el pedido ya
+    // se hubiera leído antes en la misma transacción ("Cuidado con Hibernate", ADR 0016, F). Si la espera se agota, lanza OrderLockTimeoutException,
+    // y la transacción de quien llama tiene que deshacerse.
+    Optional<Order> findByIdForUpdate(long orderId, Duration maxWait);
 
     // Mueve el vencimiento de la franja de un pedido pendiente de pago, sin pasar de su tope.
     // Devuelve false si el pedido ya no está pendiente o si la fecha pasa del tope.
