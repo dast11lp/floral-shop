@@ -150,7 +150,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
          - Si el pedido tiene un pago `PAID`, consulta también ese cobro (ver la fila de reparación).
       2. **Fase 2, en una transacción corta:**
          - Bloquea el pedido y vuelve a comprobar su estado y `hold_expires_at` (D.9).
-         - Bloquea el pago, con la primera lectura del pago en esa transacción.
+         - Bloquea el pago, con la primera lectura del pago en esa transacción. *(Desde el 2026-11-22, el bloqueo vuelve a leer la fila después de tomarla, así que no depende de este orden; ver "Cuidado con Hibernate", en F.)*
          - Aplica la tabla de abajo.
       3. **Nunca se llama a Mercado Pago con el pedido bloqueado** (D.6).
     - **La ventana entre la fase 1 y la fase 2 se busca mínima, pero no tiene una duración garantizada.** Incluye la espera por una conexión de la base y por el bloqueo del pedido (por ejemplo, si un aviso lo tiene tomado). No se hace una segunda consulta antes de la fase 2: la ventana sería prácticamente igual, y costaría otra llamada y otro posible resultado desconocido. Si Mercado Pago cambia el estado en esa ventana (por ejemplo, aprueba un pago que vimos `in_process`), el desfase queda cubierto por `PAID_WITHOUT_SLOT` y por la siguiente pasada. Se acepta ese desfase.
@@ -446,19 +446,32 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
        | Respuesta de la pasarela a la consulta | 8 s |
        | Conseguir una conexión a la base | 3 s |
        | Esperar el bloqueo del pedido o del pago | 5 s |
-       | **Total en el peor caso** | **unos 19 s** |
+       | **Total en el peor caso, contando una espera de cada una** | **unos 19 s** |
 
+       - **Corrección del 2026-11-22: el peor caso real es de unos 27 s.** La tabla cuenta una espera de conexión y una de bloqueo, pero el aviso tiene dos de cada una:
+         - dos esperas de conexión, de 3 s cada una: una para buscar el pago por su referencia, antes de consultar (paso 2), y otra para la transacción (paso 5). No se pueden juntar: la búsqueda va antes de la consulta, y no se puede tener una conexión ocupada mientras se espera a la pasarela (D.6);
+         - dos esperas de bloqueo, de 5 s cada una: la del pedido y la del pago.
+
+         En total: 3 + 3 + 8 + 3 + 5 + 5 = 27 s. **Se acepta**, con la misma razón que la excepción de abajo: lo que se guardó queda guardado, y el reenvío encuentra el pago resuelto y no hace nada. Para llegar a 27 s tienen que juntarse un grupo de conexiones lleno dos veces, una pasarela lenta y los dos bloqueos ocupados. Se descartaron un solo presupuesto de 5 s para los dos bloqueos (más código, y el peor caso queda en unos 22 s, justo en el límite) y bajar los tiempos (sin datos que lo justifiquen; el aviso se rendiría más seguido). El pendiente 56 mide si pasa en la práctica.
        - **Excepción aceptada (decisión del 2026-11-21):** la cancelación de A.21 va después de guardar y antes de responder, con los mismos tiempos que la consulta (3 s y 8 s). En el peor caso el aviso pasa de los 22 s. No hay daño, porque el reintento encuentra el pago `PAID` y no hace nada. Se descartaron los tiempos más cortos (la cancelación fallaría justo cuando la pasarela está lenta) y el trabajo en segundo plano (complejidad nueva para un caso raro). El detalle está en A.21.
        - Son valores técnicos: van en la configuración, no en la base de datos, y se ajustan con lo que se vea en producción.
+         - **Desde el 2026-11-22, todos están en `application.yaml`:** los cuatro tiempos de Mercado Pago (`payment.mercadopago.creation-connect-timeout`, `creation-read-timeout`, `status-connect-timeout` y `status-read-timeout`), el del bloqueo (`payment.resolution.lock-timeout`) y el de la conexión. Antes, los de Mercado Pago estaban fijos en el adaptador, y la revisión de la gracia de D.3 usaba una copia a mano de 5 + 15 s que no seguía un cambio. Ahora la gracia se compara al arrancar con la suma real de los dos tiempos de crear, y un tiempo que falta o no es mayor que cero no deja arrancar la aplicación.
        - **Precisión del 2026-11-20: cómo se aplican la conexión y el bloqueo.**
          - **Conexión, 3 s:** `spring.datasource.hikari.connection-timeout`, para toda la aplicación. Es solo la espera por una conexión del grupo, no un límite para las consultas. Si el aviso no la consigue, responde 503 sin cambiar nada. El efecto en el resto se mide en el pendiente 56; si perjudica, se evalúa un grupo exclusivo para el aviso.
-         - **Bloqueo, 5 s:** solo en los bloqueos del procesamiento del aviso (pedido y pago), que también usará la conciliación (A.17), con la pista estándar de JPA `jakarta.persistence.lock.timeout`, sin SQL nativo. El bloqueo al iniciar un pago no cambia. Se verifica con pruebas en PostgreSQL real:
+           - **Al programarlo (2026-11-22):** Hikari solo acepta milisegundos (`3000`; con `3s` la aplicación no arranca). Hikari usa el mismo valor como tiempo máximo para abrir una conexión nueva con PostgreSQL: si la base tarda más de 3 s en aceptarla, falla. Comprobado con una prueba: con la única conexión del grupo ocupada, otra transacción se rinde hacia los 3 s.
+         - **Bloqueo, 5 s:** solo en los bloqueos del procesamiento del aviso (pedido y pago), que también usará la conciliación (A.17), con la pista estándar de JPA `jakarta.persistence.lock.timeout`, sin SQL nativo en nuestro código. El bloqueo al iniciar un pago no cambia. Se verifica con pruebas en PostgreSQL real:
            - la espera del bloqueo falla aproximadamente a los 5 s, sin esperar a que se libere el bloqueo;
            - no deja cambios y el aviso responde 503;
            - el límite no queda en la conexión cuando se reutiliza;
            - el bloqueo del pago se prueba aparte.
 
            Si Hibernate no respetara la pista, la alternativa se decide antes de usarla.
+         - **Lo que se comprobó al programarlo (2026-11-22; código del paso 3, tanda 1):**
+           - **Hibernate 7.4.5 sí respeta la pista, y en PostgreSQL la aplica por dentro con `SET LOCAL`** (visto en sus clases `PostgreSQLLockingSupport` y `LockTimeoutHandler`): antes del `SELECT … FOR UPDATE` lee el valor actual (`select current_setting('lock_timeout', true)`), pone `set local lock_timeout = <ms>`, y después de conseguir el bloqueo vuelve a dejar el valor que había. Si la espera se agota, la transacción se deshace y el `SET LOCAL` se va con ella. **Aprobado el 2026-11-22**: lo ejecuta Hibernate, no nuestro código, y el valor es un número de milisegundos, sin texto que inyectar. PostgreSQL no tiene otra forma de limitar la espera dentro del mismo `SELECT … FOR UPDATE`.
+           - En PostgreSQL real, el bloqueo se rindió a los 5039 ms con el error `55P03`. Llega como `PessimisticLockException` de JPA, con `LockTimeoutException` de Hibernate dentro, pero no siempre a la misma profundidad: si la fila no se había leído antes en la transacción, es la causa directa; si ya se había leído, hay una capa más en medio (`PessimisticEntityLockException`). *(Corrección del 2026-11-22: la primera versión solo miraba la causa directa, y en el segundo caso salía `CannotAcquireLockException` de Spring; lo encontró una prueba.)* Por eso el helper `shared/infra/persistence/LockTimeouts` busca en toda la cadena de causas, y el adaptador lanza `OrderLockTimeoutException` o `PaymentLockTimeoutException`. En los dos casos la espera se corta a tiempo y `lock_timeout` vuelve a 0 después. Un interbloqueo (`40P01`, que PostgreSQL detecta en 1 s) no se disfraza de tiempo agotado: sale tal cual.
+           - Con una sola conexión en el grupo, después de un tiempo agotado y después de un bloqueo conseguido, la misma conexión vuelve a tener `lock_timeout` en 0, también dentro del resto de la transacción.
+           - En JPA, una espera de 0 significa "no esperar" (NOWAIT) y -1, "esperar sin límite". Por eso la configuración y los adaptadores solo aceptan de 1 ms hasta el entero más grande de milisegundos; un valor menor que 1 ms se redondearía a 0.
+           - El valor viene de la configuración, así que el bloqueo se pide con `EntityManager.find(…, PESSIMISTIC_WRITE, {lock.timeout})` y no con una anotación, que solo admite un valor fijo.
        - La espera al **crear** el cobro (5 s de conexión y 15 s de respuesta) no cambia: ahí espera el cliente, no la pasarela.
        - Si se llega a cualquiera de estos límites, se responde **503** y no se cambia nada. La pasarela reintenta, y si el aviso no llega nunca, el job y la conciliación terminan resolviendo el pago (A.13 y A.17).
      - **Requisito de diseño: la recepción del aviso va separada de su procesamiento.**
@@ -660,7 +673,22 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
   - el cliente ve "pendiente de pago" en su pedido, pero no puede pagarlo.
 
   Los dos solo aparecen por un error de código o un cambio manual en la base. Se consideraron cancelar ese enlace (cubre solo una parte de los casos) y un mensaje propio para el cliente, y no se adoptaron.
-- **Para el paso 3:** la capa de aplicación no puede escribir en el log (`ArchitectureTest`, regla 2). Los errores operativos del aviso (D.10, A.14, A.21 y A.22) necesitan una vía propia, que se decide en el plan del paso 3, ligada a P11. Además, el pago se actualiza también con JPQL condicional, porque cada cambio del pedido hace que la transacción vuelva a leer de la base lo que tenía en memoria.
+- **Para el paso 3:** la capa de aplicación no puede escribir en el log (`ArchitectureTest`, regla 2). Los errores operativos del aviso (D.10, A.14, A.21 y A.22) necesitan una vía propia, que se decide en el plan del paso 3, ligada a P11. Además, el pago se actualiza también con JPQL condicional, porque cada cambio del pedido hace que la transacción vuelva a leer de la base lo que tenía en memoria. *(Decidido en el plan del paso 3, abajo.)*
+
+**El paso 3: procesar el aviso** (parte 2 del PR 2; plan aprobado el 2026-11-22):
+- **Cómo se reparte:**
+  - **Un coordinador, sin transacción** (`payment/application/service`). Recibe la pasarela y la referencia del cobro y devuelve qué pasó: procesado, referencia desconocida o reintentar. No sabe de HTTP; lo reusan después la conciliación y el job (D.4, requisito de separación). Busca el pago por su referencia, consulta a la pasarela, abre la transacción corta y, después del commit, pide la cancelación de A.21 y escribe los errores operativos.
+  - **Una transacción corta**, con su envoltorio `@Transactional` en `infra/config` (como `TransactionalPaymentAttemptService`). Bloquea el pedido y después el pago, aplica la tabla de D.4 con `OrderPaymentOutcomeService` y devuelve qué decidió y si hay otro intento abierto por cancelar.
+  - **Los errores operativos se escriben fuera de la transacción**: después del commit, o después de deshacerla. Así un rollback no los borra, y una futura bandeja de salida (P11) no los perdería.
+- **Las cinco tandas:** 1, los bloqueos con espera máxima y los tiempos en la configuración (hecha, ver abajo); 2, las actualizaciones condicionales del pago (a `PAID`, a `EXPIRED` o `CANCELLED`, a `REFUNDED`, y solo el estado del proveedor), que nunca aceptan un resultado `UNRECOGNIZED`; 3, la vía de los errores operativos; 4, la transacción con la tabla de D.4; 5, el coordinador con la cancelación de A.21.
+- **Los errores operativos (decisión 1, opción A):** un puerto de salida, `PaymentIncidents`, en `payment/application/port/out`, con un método por caso (D.10, A.21, A.22, A.14 y P14, el reembolso de un pago pendiente, cada cancelación y la cancelación imposible). Un adaptador en `infra` los escribe en el log con SLF4J y escapa los valores externos (reusa `LogSafe`, que pasa a un paquete de infra compartido de pagos). Cuando llegue P11, otro adaptador manda la alerta sin cambiar la lógica. Solo lleva el código del pedido, ids y referencias, sin datos personales. Evitar alertas repetidas queda para P11.
+  - Se descartaron devolver los incidentes y que cada llamador los escriba (si uno se olvida, nadie lo nota) y abrir la regla 2 de `ArchitectureTest` a SLF4J (rompe una regla de arquitectura y no deja dónde enchufar P11).
+- **El tiempo agotado de un bloqueo** llega a la aplicación como una excepción propia (`OrderLockTimeoutException` o `PaymentLockTimeoutException`), no como una de Spring, que la aplicación no puede ver; el coordinador responde "reintentar". La falta de conexión ocurre antes de entrar a la transacción y la traduce a 503 la recepción (paso 4).
+- **La tanda 1, hecha el 2026-11-22:**
+  - `OrderLockService.lockById(id, espera)` y `PaymentRepositoryPort.findByIdForUpdate(id, espera)`: el candado por id con espera máxima (D.4; detalle en "Lo que se comprobó al programarlo", en D.4).
+  - **Los dos vuelven a leer la fila después de bloquearla (`refresh`), aprobado el 2026-11-22.** Una prueba mostró el riesgo que describe "Cuidado con Hibernate" (abajo): si el pago se había leído antes en la misma transacción y otro proceso lo cambió a `EXPIRED`, el bloqueo devolvía `PENDING`. Las actualizaciones condicionales (D.8) impedían escribir encima, pero el aviso terminaba en 503 y en un reenvío de unos 15 minutos, tiempo en el que el job puede liberar la franja y el pedido terminar en `PAID_WITHOUT_SLOT`. Leer de nuevo cuesta una consulta corta por bloqueo. Se descartaron solo documentar la regla (depende de que cada código nuevo la respete y esté probado), fallar si la fila ya se había leído (necesita una parte interna de Hibernate y también termina en reintento) y vaciar la memoria de la transacción (afecta otras filas que quien llama puede estar usando).
+  - **El tiempo agotado se reconoce aunque la fila ya se hubiera leído (2026-11-22).** Al volver a revisar la tanda 1, una prueba mostró que en ese caso Hibernate envuelve el error con una capa más, y salía una excepción de Spring en vez de la propia: el refuerzo de arriba arreglaba el estado devuelto, pero el error seguía dependiendo del orden de lectura. Se busca el tiempo agotado en toda la cadena de causas, en el helper `LockTimeouts` de `shared` (ADR 0010), que también tiene la pista y la revisión de "de 1 ms en adelante". Se descartaron buscar el código `55P03` de PostgreSQL (repite lo que ya hace Hibernate), revisar solo las dos formas vistas (se rompe si Hibernate agrega otra capa), traducir el error de Spring más arriba (queda lejos del bloqueo y cada uso lo repetiría), sacar la fila de la memoria antes de bloquear y cambiar a una consulta con bloqueo (habría que volver a comprobarlo todo).
+  - Los cuatro tiempos de Mercado Pago, el del bloqueo y el de la conexión, en la configuración (D.4).
 
 **Hechos del código actual que habrá que cambiar** (revisados el 2026-11-12 en `main`, 6f46a3c; estado al 2026-11-20 en `feat/payment-foundations`, `75adb8d`, parte 1 del PR 2, fusionada en `main` (#66). Los commits citados son los del PR #66; en `main` quedaron juntos en `78b131b`):
 - `StartPaymentService.start` revisa el estado del pedido fuera de la transacción, y `PaymentAttemptService.reserve` ignora que `OrderHoldService.extendHold` no pudo extender la retención. Es la carrera del contexto.
@@ -669,6 +697,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
   - **Resuelto (`cd67b6f`):** usan actualizaciones condicionales en JPQL (D.8).
 - No hay bloqueo de fila sobre pedidos ni sobre pagos (D.7).
   - **En parte (`3cc37f2`):** el pedido se bloquea al iniciar un pago, con la operación pública de pedidos. **Falta** el bloqueo del pago, que usa el aviso (parte 2, paso 3).
+  - **Resuelto en la parte 2 (paso 3, tanda 1, 2026-11-22):** el bloqueo del pedido por id y el del pago, con espera máxima (ver "El paso 3: procesar el aviso", arriba).
 - No existe la operación de liberar una franja. `ReserveSlotService` solo reserva.
   - **Sigue pendiente (PR 3, con el job).**
 - El pedido no tiene reglas de transición (sección C).
@@ -678,9 +707,10 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
   - No pone dinero en riesgo: la URL de pago solo llega al cliente después de `attachCheckout`, así que nadie puede pagar un intento que no tiene referencia.
   - **Resuelto:** el motivo se guarda desde `cd67b6f`, y su clasificación (precisión de P5) está en `75adb8d`.
 - La espera por una conexión a la base es la de HikariCP por defecto (30 s), y no hay un tiempo máximo de espera de bloqueos (`lock_timeout`). Los dos pasan de los límites del aviso (D.4, P16).
-  - **Sigue pendiente (parte 2, paso 3).**
+  - **Resuelto en la parte 2 (paso 3, tanda 1, 2026-11-22):** Hikari espera 3 s (`3000`) y los bloqueos del aviso, 5 s (`payment.resolution.lock-timeout`). Ver D.4.
 - `MercadoPagoGateway` usa un solo cliente HTTP con 5 s de conexión y 15 s de respuesta. La consulta del aviso necesita 3 s y 8 s (D.4).
   - **Resuelto en la parte 2 (`064b4a4`):** un segundo cliente, de 3 s y 8 s, para consultar y para cancelar (ver "El adaptador de la pasarela", arriba). Crear el cobro sigue con 5 s y 15 s.
+  - **Desde la tanda 1 del paso 3 (2026-11-22):** los cuatro tiempos vienen de la configuración, no están fijos en el adaptador (D.4).
 - **El comentario de la migración V10 no vale en un punto.** Dice que un estado desconocido del proveedor *"se guarda igual para poder alertar (A.14)"*. Contradice D.4 y A.14: con un resultado no reconocido no se guarda nada, y vale lo que dicen D.4 y A.14.
   - El comentario no se corrige: cambiar una migración ya aplicada cambia su huella, y Flyway no deja arrancar la aplicación en las bases donde ya corrió.
   - Error detectado el 2026-11-21.
@@ -693,6 +723,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
   - Esto vale para el código actual. El job, la bandeja de salida y la consola agregarán escrituras, y deben respetar la decisión A.4.
 
 **Cuidado con Hibernate.** Dentro de la transacción, la primera lectura del pago debe ser la que lo bloquea. Si antes se leyó sin bloqueo, Hibernate devuelve la copia que ya tenía en memoria, con el estado viejo.
+- **Comprobado y reforzado el 2026-11-22:** el riesgo es real (una prueba lo mostró). Los bloqueos por id que usan el aviso, la conciliación y el job (`OrderLockService.lockById` y `PaymentRepositoryPort.findByIdForUpdate`) vuelven a leer la fila después de bloquearla, así que ya no dependen de este orden. Sigue valiendo para `OrderLockService.lockByPublicCode`, el bloqueo al iniciar un pago, que no se cambió: ahí el pedido siempre es la primera lectura de la transacción.
 
 **Pruebas que demuestran las reglas** (PostgreSQL real; WireMock en lugar de Mercado Pago):
 - Dos avisos simultáneos del mismo pago: un solo cambio y un solo efecto (D.4).
