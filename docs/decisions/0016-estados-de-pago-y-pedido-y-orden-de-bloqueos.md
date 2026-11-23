@@ -673,7 +673,7 @@ Las reglas D.6 a D.9 se aplican a todos. Lo que falta definir de cada proceso es
   - el cliente ve "pendiente de pago" en su pedido, pero no puede pagarlo.
 
   Los dos solo aparecen por un error de código o un cambio manual en la base. Se consideraron cancelar ese enlace (cubre solo una parte de los casos) y un mensaje propio para el cliente, y no se adoptaron.
-- **Para el paso 3:** la capa de aplicación no puede escribir en el log (`ArchitectureTest`, regla 2). Los errores operativos del aviso (D.10, A.14, A.21 y A.22) necesitan una vía propia, que se decide en el plan del paso 3, ligada a P11. Además, el pago se actualiza también con JPQL condicional, porque cada cambio del pedido hace que la transacción vuelva a leer de la base lo que tenía en memoria. *(Decidido en el plan del paso 3, abajo.)*
+- **Para el paso 3:** la capa de aplicación no puede escribir en el log (`ArchitectureTest`, regla 2). Los errores operativos del aviso (D.10, A.14, A.21 y A.22) necesitan una vía propia, que se decide en el plan del paso 3, ligada a P11. Además, el pago se actualiza también con JPQL condicional, porque cada cambio del pedido hace que la transacción vuelva a leer de la base lo que tenía en memoria. *(Decidido en el plan del paso 3, abajo. Hecho: las actualizaciones del pago en la tanda 2, `199541c`, y la vía de los errores operativos en la tanda 3, `3ddeeca`.)*
 
 **El paso 3: procesar el aviso** (parte 2 del PR 2; plan aprobado el 2026-11-22):
 - **Cómo se reparte:**
