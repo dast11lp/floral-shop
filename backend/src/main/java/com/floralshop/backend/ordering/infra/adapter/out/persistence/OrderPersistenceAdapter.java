@@ -49,6 +49,14 @@ class OrderPersistenceAdapter implements OrderRepositoryPort {
         return jpa.findByPublicCode(publicCode).map(mapper::toDomain);
     }
 
+    // Sin candado. Igual que findByPublicCode: trae también las líneas, con una transacción de solo lectura si no
+    // hay una abierta.
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<Order> findById(long orderId) {
+        return jpa.findById(orderId).map(mapper::toDomain);
+    }
+
     // MANDATORY: sin una transacción abierta, falla. Un candado que se suelta al instante no protege nada.
     @Override
     @Transactional(propagation = Propagation.MANDATORY)

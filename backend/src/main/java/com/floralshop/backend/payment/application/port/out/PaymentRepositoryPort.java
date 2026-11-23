@@ -21,6 +21,11 @@ public interface PaymentRepositoryPort {
     // llama tiene que deshacerse.
     Optional<Payment> findByIdForUpdate(long paymentId, Duration maxWait);
 
+    // El pago de una pasarela por la referencia de su cobro, sin candado (ADR 0016, D.4, paso 2). A lo sumo hay uno:
+    // la pareja pasarela y referencia es única en la tabla. No exige una transacción: la usa el coordinador antes de
+    // consultar a la pasarela, fuera de toda transacción (D.6).
+    Optional<Payment> findByProviderReference(String provider, String providerReference);
+
     // El pago pendiente del pedido, si lo hay. Nunca hay más de uno (índice único en la tabla).
     Optional<Payment> findPendingByOrderId(long orderId);
 

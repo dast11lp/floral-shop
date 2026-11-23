@@ -3,6 +3,7 @@ package com.floralshop.backend.payment.application.port.out;
 import java.util.UUID;
 
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ApprovalOutcome;
+import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.payment.domain.model.PaymentStatus;
 
 // Puerto de salida: los errores operativos al resolver un pago con lo que informa la pasarela (ADR 0016, F, "El paso 3:
@@ -53,4 +54,32 @@ public interface PaymentIncidents {
     // A.21: el otro intento abierto todavía no tiene referencia (D.3), así que no se puede cancelar. Se resuelve por su
     // cuenta: pasado el plazo de gracia, lo cierra el job o el inicio de otro pago (D.3).
     void otherAttemptCannotBeCancelled(UUID orderCode, long otherPaymentId);
+
+    // D.4, paso 2: llegó una referencia de cobro que no es de ningún pago nuestro. No se consultó a la pasarela ni se
+    // creó nada. Informativo: no es un error (decisión 2 de la tanda 5, 2026-11-23).
+    void unknownReference(String provider, String providerReference);
+
+    // D.4: el pedido o el pago estaban bloqueados por otro proceso más que la espera máxima. No se cambió nada y se
+    // reintentará. Es un aviso, no un error: cuenta cuántas veces pasa (pendiente 56). Sin el id del pedido: los
+    // errores operativos no llevan ids internos de pedidos (decisión 3 de la tanda 5, 2026-11-23).
+    void resolutionBusy(long paymentId, String providerReference);
+
+    // D.4: la transacción que resuelve el pago falló por algo que no debería pasar (un pago que no cambió con el
+    // bloqueo puesto, un pedido que no existe, otro estado en la base). Se deshizo todo y se reintentará. cause es
+    // solo el tipo del error: su mensaje puede llevar el id interno del pedido (decisión 3 de la tanda 5).
+    void resolutionFailed(long paymentId, String providerReference, String cause);
+
+    // D.4, paso 3: la pasarela no respondió a la consulta, o respondió algo anómalo (F, "El adaptador de la pasarela",
+    // punto 2). No se cambió nada y se reintentará. failure es el texto que armó el adaptador de la pasarela, ya
+    // seguro para el log: con el HTTP, los códigos y la referencia escapados, y nunca el cuerpo de la respuesta
+    // (decisión 4 de la tanda 5, 2026-11-23).
+    void gatewayQueryFailed(long paymentId, String providerReference, String failure);
+
+    // D.4, paso 6: el pago cambió de estado en esta transacción (before → after). Es el punto de los efectos hacia
+    // afuera (avisar al cliente y a la florista): mientras no exista P11 se registra en el log, y P11 se enchufará
+    // aquí. Se llama una sola vez por cambio: un aviso repetido ya no cambia nada y no lo llama. orderApproval u
+    // orderClosure dicen qué pasó con el pedido (null si el cambio no lo tocó, como un reembolso). Informativo
+    // (decisión 5 de la tanda 5, 2026-11-23).
+    void paymentStatusChanged(UUID orderCode, long paymentId, String providerReference, PaymentStatus before,
+                              PaymentStatus after, ApprovalOutcome orderApproval, ClosureOutcome orderClosure);
 }

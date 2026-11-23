@@ -14,6 +14,9 @@ interface PaymentJpaRepository extends JpaRepository<PaymentJpaEntity, Long> {
 
     Optional<PaymentJpaEntity> findByOrderIdAndStatus(Long orderId, PaymentStatusColumn status);
 
+    // Usa la restricción única uq_payment_provider_reference (V8): a lo sumo un pago por pasarela y referencia.
+    Optional<PaymentJpaEntity> findByProviderAndProviderReference(String provider, String providerReference);
+
     // Usa el índice ix_payment_order (V10).
     @Query("select count(p) from PaymentJpaEntity p where p.orderId = :orderId and p.providerReference is not null")
     long countWithReference(@Param("orderId") long orderId);

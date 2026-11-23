@@ -19,4 +19,10 @@ public class OrderQueryService {
     public Order getByPublicCode(UUID publicCode) {
         return orders.findByPublicCode(publicCode).orElseThrow(() -> new OrderNotFoundException(publicCode));
     }
+
+    // Un pedido por su id interno, sin candado. Lo usa pagos para el código público de un error operativo cuando no
+    // abre la transacción (ADR 0016, F, tanda 5: un resultado no reconocido). Si no existe, error de negocio.
+    public Order getById(long orderId) {
+        return orders.findById(orderId).orElseThrow(() -> new OrderNotFoundException(orderId));
+    }
 }

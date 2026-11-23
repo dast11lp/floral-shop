@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ApprovalOutcome;
+import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
@@ -107,6 +108,58 @@ class LogPaymentIncidents implements PaymentIncidents {
                         + "cancelar (ADR 0016, A.21 y D.3). Pasado el plazo de gracia, lo cierra el job o el inicio de "
                         + "otro pago.",
                 orderCode, otherPaymentId);
+    }
+
+    @Override
+    public void unknownReference(String provider, String providerReference) {
+        log.info("Aviso de un cobro desconocido: el cobro {} (pasarela {}) no es de ningún pago nuestro. No se "
+                        + "consultó ni se creó nada (ADR 0016, D.4).",
+                LogSafe.text(providerReference), LogSafe.text(provider));
+    }
+
+    @Override
+    public void resolutionBusy(long paymentId, String providerReference) {
+        log.warn("Aviso: el pago {} (cobro {}) estaba ocupado por otro proceso. No se cambió nada; se reintentará "
+                        + "(ADR 0016, D.4).",
+                paymentId, LogSafe.text(providerReference));
+    }
+
+    @Override
+    public void resolutionFailed(long paymentId, String providerReference, String cause) {
+        log.error(ERROR + "el pago {} (cobro {}) no se pudo resolver ({}). No se cambió nada; se reintentará. "
+                        + "Revisar el pago y su pedido (ADR 0016, D.4).",
+                paymentId, LogSafe.text(providerReference), LogSafe.text(cause));
+    }
+
+    // El texto ya viene escapado por el adaptador de la pasarela: pasarlo otra vez por LogSafe duplicaría las barras y
+    // escaparía las tildes del español. Igual se cortan los saltos de línea, para que nada parta la línea.
+    @Override
+    public void gatewayQueryFailed(long paymentId, String providerReference, String failure) {
+        String shown = failure == null ? LogSafe.text(null) : failure.replace("\r", "\\r").replace("\n", "\\n");
+        log.error(ERROR + "la consulta del cobro {} del pago {} falló: {}. No se cambió nada; se reintentará "
+                        + "(ADR 0016, D.4).",
+                LogSafe.text(providerReference), paymentId, shown);
+    }
+
+    @Override
+    public void paymentStatusChanged(UUID orderCode, long paymentId, String providerReference, PaymentStatus before,
+                                     PaymentStatus after, ApprovalOutcome orderApproval,
+                                     ClosureOutcome orderClosure) {
+        log.info("Pago resuelto: el pago {} (cobro {}) del pedido {} pasó de {} a {}; el pedido: {}. Los avisos al "
+                        + "cliente y a la florista quedan para P11 (ADR 0016, D.4, paso 6).",
+                paymentId, LogSafe.text(providerReference), orderCode, before, after,
+                describe(orderApproval, orderClosure));
+    }
+
+    // Qué pasó con el pedido en un cambio del pago: por la aprobación, por el cierre, o nada (un reembolso).
+    private static String describe(ApprovalOutcome approval, ClosureOutcome closure) {
+        if (approval != null) {
+            return describe(approval);
+        }
+        if (closure == ClosureOutcome.CANCELLED) {
+            return "quedó CANCELLED (A.16)";
+        }
+        return "no cambió";
     }
 
     private static String describe(ApprovalOutcome outcome) {

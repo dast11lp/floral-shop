@@ -10,7 +10,9 @@ import org.springframework.context.annotation.Configuration;
 import com.floralshop.backend.ordering.application.service.OrderHoldService;
 import com.floralshop.backend.ordering.application.service.OrderLockService;
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService;
+import com.floralshop.backend.ordering.application.service.OrderQueryService;
 import com.floralshop.backend.payment.application.port.out.PaymentGateway;
+import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
 import com.floralshop.backend.payment.application.port.out.PaymentMethodPolicyRepositoryPort;
 import com.floralshop.backend.payment.application.port.out.PaymentRepositoryPort;
 import com.floralshop.backend.payment.application.port.out.PaymentSettingsRepositoryPort;
@@ -18,6 +20,7 @@ import com.floralshop.backend.payment.application.service.PaymentAttemptService;
 import com.floralshop.backend.payment.application.service.PaymentGatewayRegistry;
 import com.floralshop.backend.payment.application.service.PaymentOptionsService;
 import com.floralshop.backend.payment.application.service.PaymentResolutionService;
+import com.floralshop.backend.payment.application.service.ResolvePaymentService;
 import com.floralshop.backend.payment.application.service.StartPaymentService;
 import com.floralshop.backend.payment.infra.adapter.out.mercadopago.MercadoPagoProperties;
 
@@ -62,6 +65,15 @@ class PaymentBeanConfig {
                                                       PaymentResolutionProperties properties) {
         return new TransactionalPaymentResolutionService(orderLocks, orderOutcomes, payments, clock,
                 properties.lockTimeout());
+    }
+
+    // El coordinador que resuelve un pago cuando su cobro cambia (ADR 0016, D.4; tanda 5). Sin transacción propia:
+    // la consulta y la cancelación quedan fuera de toda transacción, y la transacción corta es la de arriba.
+    @Bean
+    ResolvePaymentService resolvePaymentService(PaymentRepositoryPort payments, PaymentGatewayRegistry gateways,
+                                                PaymentResolutionService resolutions, OrderQueryService orders,
+                                                PaymentIncidents incidents) {
+        return new ResolvePaymentService(payments, gateways, resolutions, orders, incidents);
     }
 
     // Sin transacción propia: coordina los pasos, y la llamada a la pasarela queda fuera de toda transacción.

@@ -19,6 +19,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ApprovalOutcome;
+import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus.Outcome;
@@ -172,6 +173,100 @@ class LogPaymentIncidentsTest {
                 "el pedido " + ORDER + " tiene otro intento abierto, el pago 124, sin referencia");
     }
 
+    // Tanda 5. Una referencia desconocida no es un error: es informativa y dice la pasarela.
+    @Test
+    void anUnknownReferenceIsInfo() {
+        incidents.unknownReference("mercadopago", REFERENCE);
+
+        assertLine(Level.INFO, "Aviso de un cobro desconocido: ", "el cobro " + REFERENCE + " (pasarela mercadopago)",
+                "No se consultó ni se creó nada", "D.4");
+    }
+
+    // La pasarela también viene de fuera (la ruta del aviso): se escapa.
+    @Test
+    void anUnknownReferenceEscapesTheProvider() {
+        incidents.unknownReference("mercado\npago", REFERENCE);
+
+        assertThat(only().getFormattedMessage()).contains("(pasarela mercado\\npago)").doesNotContain("\n");
+    }
+
+    @Test
+    void anUnknownReferenceWithoutValuesNeverThrows() {
+        assertThatCode(() -> incidents.unknownReference(null, null)).doesNotThrowAnyException();
+
+        assertThat(only().getFormattedMessage()).contains("el cobro (sin valor) (pasarela (sin valor))");
+    }
+
+    // Un bloqueo agotado es un aviso, no un error, y no lleva el id interno del pedido.
+    @Test
+    void aBusyPaymentIsAWarning() {
+        incidents.resolutionBusy(PAYMENT, REFERENCE);
+
+        assertLine(Level.WARN, "Aviso: ", "el pago 123 (cobro " + REFERENCE + ") estaba ocupado por otro proceso",
+                "No se cambió nada; se reintentará", "D.4");
+        assertThat(only().getFormattedMessage()).doesNotContain("pedido");
+    }
+
+    // Una falla que no debería pasar es un error operativo, sin alerta, con el tipo del error.
+    @Test
+    void aFailedResolutionIsAnErrorWithItsCause() {
+        incidents.resolutionFailed(PAYMENT, REFERENCE, "IllegalStateException");
+
+        assertLine(Level.ERROR, "Error operativo: ",
+                "el pago 123 (cobro " + REFERENCE + ") no se pudo resolver (IllegalStateException)",
+                "No se cambió nada; se reintentará", "Revisar el pago y su pedido");
+    }
+
+    // Decisión 4 de la tanda 5. El texto del adaptador se escribe tal cual: ya viene escapado, y las tildes no se
+    // tocan. Solo se cortan los saltos de línea.
+    @Test
+    void aFailedQueryIsAnErrorWithTheAdapterText() {
+        incidents.gatewayQueryFailed(PAYMENT, REFERENCE,
+                "Mercado Pago no respondió a la consulta del cobro " + REFERENCE + ": SocketTimeoutException");
+
+        assertLine(Level.ERROR, "Error operativo: ", "la consulta del cobro " + REFERENCE + " del pago 123 falló: "
+                        + "Mercado Pago no respondió a la consulta del cobro " + REFERENCE + ": SocketTimeoutException",
+                "No se cambió nada; se reintentará", "D.4");
+    }
+
+    @Test
+    void aFailedQueryCannotBreakTheLine() {
+        incidents.gatewayQueryFailed(PAYMENT, REFERENCE, "falla\r\nError operativo: falso");
+
+        assertThat(only().getFormattedMessage()).contains("falla\\r\\nError operativo: falso")
+                .doesNotContain("\n", "\r");
+    }
+
+    // Decisión 5 de la tanda 5 (D.4, paso 6). Un cambio de estado es informativo y dice qué pasó con el pedido.
+    @Test
+    void anApprovalIsInfoWithTheOrder() {
+        incidents.paymentStatusChanged(ORDER, PAYMENT, REFERENCE, PaymentStatus.PENDING, PaymentStatus.PAID,
+                ApprovalOutcome.CONFIRMED, null);
+
+        assertLine(Level.INFO, "Pago resuelto: ", "el pago 123 (cobro " + REFERENCE + ") del pedido " + ORDER
+                + " pasó de PENDING a PAID; el pedido: quedó CONFIRMED", "quedan para P11", "D.4, paso 6");
+    }
+
+    @Test
+    void aClosureSaysWhetherTheOrderWasCancelled() {
+        incidents.paymentStatusChanged(ORDER, PAYMENT, REFERENCE, PaymentStatus.PENDING, PaymentStatus.EXPIRED, null,
+                ClosureOutcome.CANCELLED);
+        incidents.paymentStatusChanged(ORDER, PAYMENT, REFERENCE, PaymentStatus.PENDING, PaymentStatus.CANCELLED,
+                null, ClosureOutcome.UNCHANGED);
+
+        assertThat(logs.list).extracting(ILoggingEvent::getFormattedMessage).satisfiesExactly(
+                line -> assertThat(line).contains("pasó de PENDING a EXPIRED; el pedido: quedó CANCELLED (A.16)"),
+                line -> assertThat(line).contains("pasó de PENDING a CANCELLED; el pedido: no cambió"));
+    }
+
+    @Test
+    void aRefundSaysTheOrderDidNotChange() {
+        incidents.paymentStatusChanged(ORDER, PAYMENT, REFERENCE, PaymentStatus.PAID, PaymentStatus.REFUNDED, null,
+                null);
+
+        assertLine(Level.INFO, "Pago resuelto: ", "pasó de PAID a REFUNDED; el pedido: no cambió");
+    }
+
     // En TODOS los casos la referencia del cobro pasa por LogSafe: una con saltos de línea no parte la línea del log
     // ni inventa una línea falsa.
     @Test
@@ -189,8 +284,14 @@ class LogPaymentIncidentsTest {
                 new CancelResult(CancelResult.Outcome.CANCELLED, "cancel-key", 200, List.of()));
         incidents.otherAttemptCancellation(ORDER, PAYMENT, reference,
                 new CancelResult(CancelResult.Outcome.UNCONFIRMED, "cancel-key", null, List.of()));
+        incidents.unknownReference("mercadopago", reference);
+        incidents.resolutionBusy(PAYMENT, reference);
+        incidents.resolutionFailed(PAYMENT, reference, "IllegalStateException");
+        incidents.gatewayQueryFailed(PAYMENT, reference, "no respondió");
+        incidents.paymentStatusChanged(ORDER, PAYMENT, reference, PaymentStatus.PENDING, PaymentStatus.PAID,
+                ApprovalOutcome.CONFIRMED, null);
 
-        assertThat(logs.list).hasSize(8).allSatisfy(event -> assertThat(event.getFormattedMessage())
+        assertThat(logs.list).hasSize(13).allSatisfy(event -> assertThat(event.getFormattedMessage())
                 .contains("ORD\\r\\nError operativo: falso").doesNotContain("\n", "\r"));
     }
 
@@ -206,9 +307,13 @@ class LogPaymentIncidentsTest {
             incidents.lateApproval(null, PAYMENT, null, null, null);
             incidents.otherAttemptCancellation(null, PAYMENT, null, null);
             incidents.otherAttemptCannotBeCancelled(null, PAYMENT);
+            incidents.resolutionBusy(PAYMENT, null);
+            incidents.resolutionFailed(PAYMENT, null, null);
+            incidents.gatewayQueryFailed(PAYMENT, null, null);
+            incidents.paymentStatusChanged(null, PAYMENT, null, null, null, null, null);
         }).doesNotThrowAnyException();
 
-        assertThat(logs.list).hasSize(8);
+        assertThat(logs.list).hasSize(12);
         assertThat(logs.list).allSatisfy(event -> assertThat(event.getFormattedMessage()).contains("123"));
     }
 }

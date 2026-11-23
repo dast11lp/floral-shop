@@ -92,6 +92,12 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort {
     }
 
     @Override
+    public Optional<Payment> findByProviderReference(String provider, String providerReference) {
+        return jpa.findByProviderAndProviderReference(provider, providerReference)
+                .map(PaymentPersistenceAdapter::toDomain);
+    }
+
+    @Override
     public Optional<Payment> findPendingByOrderId(long orderId) {
         return jpa.findByOrderIdAndStatus(orderId, PaymentStatusColumn.PENDING).map(PaymentPersistenceAdapter::toDomain);
     }

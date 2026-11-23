@@ -118,7 +118,7 @@ public class PaymentResolutionService {
         // Solo puede haber un PENDING por pedido (índice único): si queda uno, es otro intento (A.21). Se devuelve con
         // cualquier resultado del pedido, también si ya estaba pagado o cancelado (decisión del 2026-11-23, opción B).
         Optional<OtherAttempt> other = payments.findPendingByOrderId(payment.orderId())
-                .map(pending -> new OtherAttempt(pending.id(), pending.providerReference()));
+                .map(pending -> new OtherAttempt(pending.id(), pending.provider(), pending.providerReference()));
         return new Decision(PaymentStatus.PAID, approval, null, false, other);
     }
 

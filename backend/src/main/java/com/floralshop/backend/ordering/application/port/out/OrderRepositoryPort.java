@@ -16,6 +16,10 @@ public interface OrderRepositoryPort {
 
     Optional<Order> findByPublicCode(UUID publicCode);
 
+    // El pedido por su id interno, sin candado. Para leerlo fuera de una transacción que lo bloquee (por ejemplo,
+    // el código público para un error operativo de pagos, ADR 0016, F, tanda 5).
+    Optional<Order> findById(long orderId);
+
     // El pedido con candado (SELECT ... FOR UPDATE) hasta que termine la transacción de quien lo pide.
     // Exige una transacción abierta (ADR 0016, D.7).
     Optional<Order> findByPublicCodeForUpdate(UUID publicCode);

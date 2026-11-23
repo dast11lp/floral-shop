@@ -38,10 +38,8 @@ import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeSe
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.ordering.domain.exception.OrderLockTimeoutException;
 import com.floralshop.backend.ordering.domain.model.OrderStatus;
-import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus.Outcome;
-import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
 import com.floralshop.backend.payment.application.service.PaymentResolution;
 import com.floralshop.backend.payment.application.service.PaymentResolution.OtherAttempt;
 import com.floralshop.backend.payment.application.service.PaymentResolutionService;
@@ -154,7 +152,7 @@ class PaymentResolutionIntegrationTest {
 
     // Lo que el coordinador escribiría después del commit.
     private static List<String> incidents(PaymentResolution resolution) {
-        RecordingIncidents recording = new RecordingIncidents();
+        RecordingPaymentIncidents recording = new RecordingPaymentIncidents();
         resolution.reportTo(recording);
         return recording.calls;
     }
@@ -407,7 +405,7 @@ class PaymentResolutionIntegrationTest {
 
         PaymentResolution resolution = resolve(id, order, APPROVED);
 
-        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, "ORDTST02DEF"));
+        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, "mercadopago", "ORDTST02DEF"));
         assertThat(resolution.otherAttempt().orElseThrow().hasReference()).isTrue();
         assertThat(payment(other)).isEqualTo(new Row("PENDING", null, null, null));
     }
@@ -421,7 +419,7 @@ class PaymentResolutionIntegrationTest {
 
         PaymentResolution resolution = resolve(id, order, APPROVED);
 
-        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, null));
+        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, "mercadopago", null));
         assertThat(resolution.otherAttempt().orElseThrow().hasReference()).isFalse();
     }
 
@@ -449,7 +447,7 @@ class PaymentResolutionIntegrationTest {
         assertThat(payment(id).status()).isEqualTo("PAID");
         assertThat(orderStatus(order)).isEqualTo(orderAfter.name());
         assertThat(resolution.approval()).isEqualTo(approval);
-        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, "ORDTST02DEF"));
+        assertThat(resolution.otherAttempt()).contains(new OtherAttempt(other, "mercadopago", "ORDTST02DEF"));
         assertThat(payment(other)).isEqualTo(new Row("PENDING", null, null, null));
         List<String> expected = new ArrayList<>();
         expected.add("lateApproval " + code + " " + id + " " + REFERENCE + " EXPIRED " + approval);
@@ -776,57 +774,6 @@ class PaymentResolutionIntegrationTest {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(ex);
-        }
-    }
-
-    // Un PaymentIncidents que solo anota cada llamada, con sus datos, en el orden en que llegan.
-    static final class RecordingIncidents implements PaymentIncidents {
-
-        final List<String> calls = new ArrayList<>();
-
-        @Override
-        public void orderSlotInconsistent(UUID orderCode, long paymentId, String providerReference) {
-            calls.add("orderSlotInconsistent " + orderCode + " " + paymentId + " " + providerReference);
-        }
-
-        @Override
-        public void paidOnCancelledOrder(UUID orderCode, long paymentId, String providerReference) {
-            calls.add("paidOnCancelledOrder " + orderCode + " " + paymentId + " " + providerReference);
-        }
-
-        @Override
-        public void secondPaymentApproved(UUID orderCode, long paymentId, String providerReference) {
-            calls.add("secondPaymentApproved " + orderCode + " " + paymentId + " " + providerReference);
-        }
-
-        @Override
-        public void severalApprovedTransactions(UUID orderCode, long paymentId, String providerReference) {
-            calls.add("severalApprovedTransactions " + orderCode + " " + paymentId + " " + providerReference);
-        }
-
-        @Override
-        public void unexpectedGatewayStatus(UUID orderCode, long paymentId, String providerReference,
-                                            PaymentStatus ours, GatewayStatus received) {
-            calls.add("unexpectedGatewayStatus " + orderCode + " " + paymentId + " " + providerReference + " " + ours
-                    + " " + received.outcome());
-        }
-
-        @Override
-        public void lateApproval(UUID orderCode, long paymentId, String providerReference, PaymentStatus previous,
-                                 ApprovalOutcome orderOutcome) {
-            calls.add("lateApproval " + orderCode + " " + paymentId + " " + providerReference + " " + previous + " "
-                    + orderOutcome);
-        }
-
-        @Override
-        public void otherAttemptCancellation(UUID orderCode, long otherPaymentId, String otherProviderReference,
-                                             CancelResult result) {
-            calls.add("otherAttemptCancellation " + otherPaymentId);
-        }
-
-        @Override
-        public void otherAttemptCannotBeCancelled(UUID orderCode, long otherPaymentId) {
-            calls.add("otherAttemptCannotBeCancelled " + otherPaymentId);
         }
     }
 }

@@ -27,7 +27,8 @@ public record PaymentResolution(UUID orderCode, long paymentId, String providerR
                                 ClosureOutcome closure, boolean unexpected, Optional<OtherAttempt> otherAttempt) {
 
     // Otro intento abierto del pedido. Sin referencia (D.3), todavía no se puede cancelar en la pasarela.
-    public record OtherAttempt(long paymentId, String providerReference) {
+    // provider: su pasarela, que puede no ser la del pago aprobado (ADR 0014: varias a la vez). Se cancela en la suya.
+    public record OtherAttempt(long paymentId, String provider, String providerReference) {
 
         public boolean hasReference() {
             return providerReference != null;
