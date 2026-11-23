@@ -1,4 +1,4 @@
-package com.floralshop.backend.payment.infra.adapter.out.mercadopago;
+package com.floralshop.backend.payment.infra.log;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
