@@ -398,7 +398,7 @@ El vencimiento del cobro no cancela el pedido; lo cancela el vencimiento de la r
         - Así, si el aviso era real y nuestra clave estaba mal configurada, la pasarela lo sigue reenviando, y al corregir la clave se procesa solo. Responder 200 haría perder avisos reales sin enterarnos.
         - Si se repiten muchos avisos con firma inválida seguidos, se genera una alerta, porque probablemente la clave está mal configurada (P11).
         - Sin clave configurada en el servidor, se rechazan todos los avisos y se registra un error al arrancar. Nada se acepta sin verificar.
-        - **Por ahora no se limita la antigüedad del aviso** (el `ts` de la firma). No se sabe si la pasarela lo renueva en cada reintento, y un límite podría rechazar reintentos legítimos. Un aviso repetido no hace daño (D.4). Se revisa con V8.
+        - **Por ahora no se limita la antigüedad del aviso** (el `ts` de la firma). No se sabe si la pasarela lo renueva en cada reintento, y un límite podría rechazar reintentos legítimos. Un aviso repetido no hace daño (D.4). V8 no lo pudo responder en el sandbox (Mercado Pago no reenvió el aviso); se revisa con el pendiente 67.
         - Aunque un aviso falso pasara, no podría cambiar el estado de un pago, porque el estado siempre se consulta a la pasarela (D.2). La firma protege sobre todo de que alguien nos obligue a hacer consultas sin fin.
      2. Buscar nuestro pago por la pasarela y la referencia del cobro. **Si la referencia es desconocida** (P16, parte 2, aprobada el 2026-11-15): se responde 200, se registra en el log con su id, **no se consulta a la pasarela y nunca se crea un pago**.
         - Casos: una order "fantasma" de una creación sin confirmar (D.3); un aviso de order creada que llega antes de guardar la referencia (`attachCheckout`), cuando el cliente todavía no tiene el enlace; o una order ajena a la tienda en la misma cuenta.
@@ -1032,13 +1032,32 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
   - con una **llave nueva**, responde 409 `order_already_canceled`.
   
   El diseño de A.13 sigue sin depender de esa respuesta: ante cualquier cosa que no sea un 200 claro, vuelve a consultar.
-- **V3.** El nombre real del tema de los avisos (`order`, `orders` u `orders_v2`; las páginas oficiales no coinciden), y si los reembolsos (`refunded`) llegan por el mismo tema.
+- **V3. Hecha el 2026-11-23, salvo los reembolsos.** La pregunta era el nombre real del tema de los avisos (`order`, `orders` u `orders_v2`; las páginas oficiales no coinciden), y si los reembolsos (`refunded`) llegan por el mismo tema. Se probó con ngrok y un receptor temporal, fuera del repositorio, sobre una order de prueba pagada con APRO.
+  - El tema es **`order`**:
+    - en la dirección del aviso llegan `type=order`, `data.id` y `data.external_reference`;
+    - en el cuerpo llegan `type: order` y `action: order.processed`, con `data.id`, `status` y `status_detail`.
+  - Crear la order no mandó ningún aviso. Solo llegó uno, al pagarla.
+  - **Las simulaciones del panel no se parecen al aviso real:**
+    - la de pagos llega con `type=payment`;
+    - la de orders trae `data.type: point` y un id corto de prueba;
+    - las dos traen un encabezado `x-retry` que el aviso real no trae.
+
+    No sirven para probar la recepción.
+  - **Falta:** saber si un reembolso llega por el mismo tema. Queda para el pendiente 67.
 - **V5. Hecha el 2026-11-13.** Tres orders creadas por nuestra integración (una aprobada, una en revisión y una cancelada) devuelven `type: online`, `processing_mode: manual` y `capture_mode: automatic_async` al consultarlas con `GET /v1/orders/{id}`. Se leyó con la consulta, no con la respuesta de creación, que no guardamos; según la guía de Checkout Pro, la respuesta de creación trae el mismo valor.
   - *Dato relacionado con V1, sin comprobar:* la referencia dice que con `automatic_async` "la order puede permanecer en status=processing esperando actualización asíncrona". Podría explicar por qué OTHE y FUND quedaron `processing / in_process`. Es una hipótesis, no una conclusión.
 - **V4 (para la mejora futura de P6; no bloquea).** Repetir la creación de un cobro con la misma llave de idempotencia: ¿devuelve la misma order? Solo hace falta para la mejora futura de P6.
 - **V6. Hecha el 2026-11-22.** Una order en `action_required / waiting_retry` **sí se cancela**. Queda `canceled / canceled`, y su transacción rechazada pasa a `canceled / canceled_transaction`. Desde la pestaña que el cliente ya tenía abierta, el checkout todavía muestra el formulario de pago, pero **no deja pagar** ("Lo que querías pagar ya no se encuentra disponible"). El detalle está en "Comprobaciones del 2026-11-21 y del 2026-11-22".
 - **V7. Hecha el 2026-11-22.** Mercado Pago acepta un `expiration_time` de 30 segundos (`PT30S`); no se probó uno menor. Las orders con 30 segundos y con 1 minuto pasaron a `canceled / expired` entre 2,3 y 3 minutos después de vencer, igual que los 2,5 minutos observados con 15 minutos.
-- **V8 (pendiente, se hace al implementar el PR 2).** El formato exacto de la firma de los avisos de Orders: cómo se arma el texto que se firma (con `x-request-id`, el id del recurso y `ts`), y si `ts` cambia en cada reintento. La página de avisos lo explica en una pestaña ("Sin SDKs") que no se pudo leer. Se comprueba con un aviso real del sandbox. Con el resultado se revisa si conviene limitar la antigüedad del aviso (D.4).
+- **V8. Hecha en parte el 2026-11-23.** La pregunta era el formato exacto de la firma de los avisos de Orders: cómo se arma el texto que se firma (con `x-request-id`, el id del recurso y `ts`), y si `ts` cambia en cada reintento. La página de avisos lo explica en una pestaña ("Sin SDKs") que no se pudo leer. Se comprobó con el aviso real de V3.
+  - **El encabezado:** `x-signature: ts=…,v1=…`. `ts` está en segundos y es unos 4 s anterior a la llegada.
+  - **El texto que se firma:** `id:{data.id};request-id:{x-request-id};ts:{ts};`, con HMAC-SHA256, la clave del panel y el resultado en hexadecimal.
+  - **El id va en minúsculas.** El id real de la order viene en mayúsculas y la firma solo coincide con su versión en minúsculas. En las simulaciones no se nota, porque sus ids son solo números. Sirve el `data.id` de la dirección o el del cuerpo: son iguales.
+  - **Sin respuesta: si `ts` cambia en un reintento.**
+    - El receptor respondió 500 al aviso real y Mercado Pago no lo reenvió en unas 3 horas.
+    - El panel mostró ese envío como **502**, aunque el receptor y ngrok registraron 500. No se encontró por qué.
+    - Queda para el pendiente 67.
+  - **Para D.4:** la antigüedad del aviso sigue sin limitarse.
 - **V9 (pendiente, no bloqueante): ¿Mercado Pago borra las orders vencidas después de unos días?**
   - **Lo observado:**
     - la Order 4 (`failed / expired`, creada el 2026-11-13) respondía 200 el 2026-11-21, y responde **404** el 2026-11-22, en dos consultas separadas por unas horas;
