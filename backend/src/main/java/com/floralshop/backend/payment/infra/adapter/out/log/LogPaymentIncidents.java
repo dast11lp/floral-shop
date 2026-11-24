@@ -10,6 +10,7 @@ import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeSe
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
+import com.floralshop.backend.payment.application.port.out.NotificationRejection;
 import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
 import com.floralshop.backend.payment.domain.model.PaymentStatus;
 import com.floralshop.backend.payment.infra.log.LogSafe;
@@ -149,6 +150,46 @@ class LogPaymentIncidents implements PaymentIncidents {
                         + "cliente y a la florista quedan para P11 (ADR 0016, D.4, paso 6).",
                 paymentId, LogSafe.text(providerReference), orderCode, before, after,
                 describe(orderApproval, orderClosure));
+    }
+
+    // Todo lo que llega aquí viene del aviso, o sea de fuera: la pasarela (de la ruta) y la referencia pasan por
+    // LogSafe, y la hora firmada solo se muestra si son dígitos.
+    @Override
+    public void notificationRejected(String provider, NotificationRejection reason, String providerReference,
+                                     String timestamp, boolean requestIdPresent) {
+        log.warn("Aviso rechazado: un aviso de la pasarela {} no pasó la firma ({}); se respondió 401 y no se "
+                        + "procesó nada. Cobro {}, hora firmada (ts) {}, x-request-id: {}. Si se repite con avisos "
+                        + "reales, revisar la clave de los avisos (ADR 0016, D.4, paso 1).",
+                LogSafe.text(provider), describe(reason), LogSafe.text(providerReference), digitsOnly(timestamp),
+                requestIdPresent ? "sí" : "no");
+    }
+
+    @Override
+    public void notificationWithoutReference(String provider) {
+        log.warn("Aviso sin cobro: un aviso de la pasarela {} con la firma correcta no decía de qué cobro era. No hay "
+                        + "nada que procesar (ADR 0016, D.4).",
+                LogSafe.text(provider));
+    }
+
+    private static String describe(NotificationRejection reason) {
+        if (reason == null) {
+            return LogSafe.text(null);
+        }
+        return switch (reason) {
+            case NO_SECRET -> "el servidor no tiene la clave de los avisos";
+            case MISSING_SIGNATURE -> "falta la firma";
+            case MALFORMED_SIGNATURE -> "la firma tiene un formato inválido";
+            case REPEATED_REFERENCE -> "la referencia del cobro viene repetida";
+            case SIGNATURE_MISMATCH -> "la firma no coincide";
+        };
+    }
+
+    // Hasta 19 dígitos (lo que cabe en un long); cualquier otra cosa no se escribe.
+    private static String digitsOnly(String value) {
+        if (value == null) {
+            return LogSafe.text(null);
+        }
+        return value.matches("\\d{1,19}") ? value : "(no numérica)";
     }
 
     // Qué pasó con el pedido en un cambio del pago: por la aprobación, por el cierre, o nada (un reembolso).

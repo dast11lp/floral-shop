@@ -23,6 +23,7 @@ import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeSe
 import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus.Outcome;
+import com.floralshop.backend.payment.application.port.out.NotificationRejection;
 import com.floralshop.backend.payment.domain.model.PaymentStatus;
 
 // Los errores operativos de los pagos, leídos del log real (ADR 0016, F, "El paso 3", decisión 1; tanda 3).
@@ -290,8 +291,10 @@ class LogPaymentIncidentsTest {
         incidents.gatewayQueryFailed(PAYMENT, reference, "no respondió");
         incidents.paymentStatusChanged(ORDER, PAYMENT, reference, PaymentStatus.PENDING, PaymentStatus.PAID,
                 ApprovalOutcome.CONFIRMED, null);
+        incidents.notificationRejected("mercadopago", NotificationRejection.SIGNATURE_MISMATCH, reference, "1",
+                true);
 
-        assertThat(logs.list).hasSize(13).allSatisfy(event -> assertThat(event.getFormattedMessage())
+        assertThat(logs.list).hasSize(14).allSatisfy(event -> assertThat(event.getFormattedMessage())
                 .contains("ORD\\r\\nError operativo: falso").doesNotContain("\n", "\r"));
     }
 
@@ -315,5 +318,81 @@ class LogPaymentIncidentsTest {
 
         assertThat(logs.list).hasSize(12);
         assertThat(logs.list).allSatisfy(event -> assertThat(event.getFormattedMessage()).contains("123"));
+    }
+
+    // Una firma rechazada (decisión 4 del paso 4, 2026-11-24): un aviso, no un error. Lleva lo que permite saber si es
+    // un aviso falso o la clave mal configurada: el motivo, la pasarela, el cobro, la hora firmada y si vino
+    // x-request-id. Nunca la clave ni las firmas (no las recibe).
+    @Test
+    void aRejectedNotificationIsAWarningWithWhatTellsTheCasesApart() {
+        incidents.notificationRejected("mercadopago", NotificationRejection.SIGNATURE_MISMATCH, REFERENCE,
+                "1795473342", true);
+
+        assertLine(Level.WARN, "Aviso rechazado: ", "un aviso de la pasarela mercadopago no pasó la firma "
+                        + "(la firma no coincide); se respondió 401 y no se procesó nada",
+                "Cobro " + REFERENCE + ", hora firmada (ts) 1795473342, x-request-id: sí",
+                "revisar la clave de los avisos", "D.4, paso 1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(NotificationRejection.class)
+    void everyRejectionReasonHasItsOwnText(NotificationRejection reason) {
+        incidents.notificationRejected("mercadopago", reason, REFERENCE, "1", false);
+
+        String expected = switch (reason) {
+            case NO_SECRET -> "(el servidor no tiene la clave de los avisos)";
+            case MISSING_SIGNATURE -> "(falta la firma)";
+            case MALFORMED_SIGNATURE -> "(la firma tiene un formato inválido)";
+            case REPEATED_REFERENCE -> "(la referencia del cobro viene repetida)";
+            case SIGNATURE_MISMATCH -> "(la firma no coincide)";
+        };
+        assertLine(Level.WARN, "Aviso rechazado: ", expected, "x-request-id: no");
+    }
+
+    // La hora firmada viene de fuera: solo se escribe si son dígitos.
+    @Test
+    void aRejectedNotificationShowsTheTimestampOnlyIfItIsDigits() {
+        incidents.notificationRejected("mercadopago", NotificationRejection.SIGNATURE_MISMATCH, REFERENCE,
+                "12\nError operativo: falso", true);
+        incidents.notificationRejected("mercadopago", NotificationRejection.SIGNATURE_MISMATCH, REFERENCE,
+                "12345678901234567890", true);
+        incidents.notificationRejected("mercadopago", NotificationRejection.MISSING_SIGNATURE, REFERENCE, null,
+                true);
+
+        assertThat(logs.list).hasSize(3);
+        assertThat(logs.list.get(0).getFormattedMessage()).contains("hora firmada (ts) (no numérica)")
+                .doesNotContain("falso", "\n");
+        assertThat(logs.list.get(1).getFormattedMessage()).contains("hora firmada (ts) (no numérica)");
+        assertThat(logs.list.get(2).getFormattedMessage()).contains("hora firmada (ts) (sin valor)");
+    }
+
+    // La pasarela viene de la ruta, y el cobro de la dirección: los dos se escapan.
+    @Test
+    void aRejectedNotificationEscapesTheProvider() {
+        incidents.notificationRejected("mercado\npago", NotificationRejection.MISSING_SIGNATURE, null, null, false);
+
+        assertThat(only().getFormattedMessage()).contains("la pasarela mercado\\npago no pasó", "Cobro (sin valor)")
+                .doesNotContain("\n");
+    }
+
+    @Test
+    void aSignedNotificationWithoutReferenceIsAWarning() {
+        incidents.notificationWithoutReference("mercadopago");
+
+        assertLine(Level.WARN, "Aviso sin cobro: ", "un aviso de la pasarela mercadopago con la firma correcta no "
+                + "decía de qué cobro era", "No hay nada que procesar", "D.4");
+    }
+
+    @Test
+    void theNotificationLinesNeverThrowWithMissingValues() {
+        assertThatCode(() -> {
+            incidents.notificationRejected(null, null, null, null, false);
+            incidents.notificationWithoutReference(null);
+        }).doesNotThrowAnyException();
+
+        assertThat(logs.list).hasSize(2);
+        assertThat(logs.list.get(0).getFormattedMessage()).contains("pasarela (sin valor) no pasó la firma "
+                + "((sin valor))");
+        assertThat(logs.list.get(1).getFormattedMessage()).contains("pasarela (sin valor) con la firma correcta");
     }
 }

@@ -76,6 +76,8 @@ class StartPaymentApiIntegrationTest {
     static void mercadoPagoProperties(DynamicPropertyRegistry registry) {
         registry.add("payment.mercadopago.base-url", mercadoPago::baseUrl);
         registry.add("payment.mercadopago.access-token", () -> "APP_USR-credencial-inventada");
+        // Las dos o ninguna (ADR 0016, D.4): con el token va una clave de avisos, también inventada.
+        registry.add("payment.mercadopago.webhook-secret", () -> "clave-de-avisos-inventada");
     }
 
     @Autowired

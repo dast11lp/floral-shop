@@ -60,11 +60,23 @@ class MercadoPagoGatewayTest {
                 Duration.ofSeconds(8));
     }
 
+    // Con el token va una clave inventada, y sin token ninguna: las dos o ninguna (ADR 0016, D.4).
     private MercadoPagoGateway gateway(String accessToken, Duration creationConnect, Duration creationRead,
                                        Duration statusConnect, Duration statusRead) {
-        return new MercadoPagoGateway(new MercadoPagoProperties(accessToken, mercadoPago.baseUrl(),
+        String secret = accessToken == null || accessToken.isBlank() ? null : "clave-de-prueba-inventada";
+        return gateway(accessToken, secret, creationConnect, creationRead, statusConnect, statusRead);
+    }
+
+    private MercadoPagoGateway gateway(String accessToken, String webhookSecret, Duration creationConnect,
+                                       Duration creationRead, Duration statusConnect, Duration statusRead) {
+        return new MercadoPagoGateway(new MercadoPagoProperties(accessToken, webhookSecret, mercadoPago.baseUrl(),
                 "http://localhost:3000/pago/resultado", Duration.ofMinutes(15), creationConnect, creationRead,
                 statusConnect, statusRead), Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    private MercadoPagoGateway gatewayWithCredentials(String accessToken, String webhookSecret) {
+        return gateway(accessToken, webhookSecret, Duration.ofSeconds(5), Duration.ofSeconds(15),
+                Duration.ofSeconds(3), Duration.ofSeconds(8));
     }
 
     // Con tiempos cortos al consultar y cancelar, para no esperar los 8 segundos reales.
@@ -84,6 +96,37 @@ class MercadoPagoGatewayTest {
         assertThat(gateway("").isConfigured()).isFalse();
         assertThat(gateway("   ").isConfigured()).isFalse();
         assertThat(gateway(null).isConfigured()).isFalse();
+    }
+
+    // El token y la clave de los avisos: las dos o ninguna (decisión 7 del paso 4, 2026-11-24). Con solo una no se
+    // crea el adaptador y la aplicación no arranca. El mensaje nombra la variable que falta y nunca muestra un valor.
+    @Test
+    void theTokenWithoutTheSecretDoesNotStart() {
+        assertThatThrownBy(() -> gatewayWithCredentials("APP_USR-token-inventado-123", null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MERCADOPAGO_WEBHOOK_SECRET")
+                .message().doesNotContain("APP_USR-token-inventado-123");
+        assertThatThrownBy(() -> gatewayWithCredentials("APP_USR-token-inventado-123", "   "))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MERCADOPAGO_WEBHOOK_SECRET");
+    }
+
+    @Test
+    void theSecretWithoutTheTokenDoesNotStart() {
+        assertThatThrownBy(() -> gatewayWithCredentials(null, "clave-inventada-456"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MERCADOPAGO_ACCESS_TOKEN")
+                .message().doesNotContain("clave-inventada-456");
+        assertThatThrownBy(() -> gatewayWithCredentials(" ", "clave-inventada-456"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MERCADOPAGO_ACCESS_TOKEN");
+    }
+
+    @Test
+    void bothOrNoneStart() {
+        assertThat(gatewayWithCredentials("APP_USR-123", "clave-inventada").isConfigured()).isTrue();
+        assertThat(gatewayWithCredentials(null, null).isConfigured()).isFalse();
+        assertThat(gatewayWithCredentials("", " ").isConfigured()).isFalse();
     }
 
     @Test

@@ -47,7 +47,7 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 class MercadoPagoGateway implements PaymentGateway {
 
-    static final String PROVIDER = "mercadopago";
+    static final String PROVIDER = MercadoPagoProperties.PROVIDER;
 
     private static final Logger log = LoggerFactory.getLogger(MercadoPagoGateway.class);
 
@@ -75,6 +75,7 @@ class MercadoPagoGateway implements PaymentGateway {
     private final RestClient statusHttp;
 
     MercadoPagoGateway(MercadoPagoProperties properties, Clock clock) {
+        requireBothCredentialsOrNone(properties);
         this.properties = properties;
         this.clock = clock;
         this.translator = new MercadoPagoOrderTranslator(clock);
@@ -82,6 +83,25 @@ class MercadoPagoGateway implements PaymentGateway {
                 properties.creationReadTimeout());
         this.statusHttp = restClient(properties.baseUrl(), properties.statusConnectTimeout(),
                 properties.statusReadTimeout());
+    }
+
+    // El token y la clave de los avisos van juntos: las dos o ninguna (ADR 0016, D.4, paso 1; decisión 7 del paso 4,
+    // 2026-11-24). Con el token sin la clave, Mercado Pago cobraría pagos que ningún aviso podría confirmar; con la
+    // clave sin el token, no se podría crear ni consultar un cobro. Con solo una, la aplicación no arranca: el problema
+    // se ve al desplegar, antes de que entre un cliente. Sin ninguna, arranca sin ofrecer Mercado Pago (pruebas, CI).
+    // La revisión va aquí y no en MercadoPagoProperties: el mensaje lo armamos nosotros y nombra solo la variable que
+    // falta, nunca un valor (un fallo al leer la configuración lo arma Spring, que podría mostrar los valores).
+    private static void requireBothCredentialsOrNone(MercadoPagoProperties properties) {
+        if (properties.hasAccessToken() && !properties.hasWebhookSecret()) {
+            throw new IllegalStateException("Mercado Pago tiene el token (MERCADOPAGO_ACCESS_TOKEN) pero le falta la "
+                    + "clave de los avisos (MERCADOPAGO_WEBHOOK_SECRET, payment.mercadopago.webhook-secret). Se "
+                    + "configuran las dos o ninguna: sin la clave, ningún pago se podría confirmar (ADR 0016, D.4).");
+        }
+        if (!properties.hasAccessToken() && properties.hasWebhookSecret()) {
+            throw new IllegalStateException("Mercado Pago tiene la clave de los avisos (MERCADOPAGO_WEBHOOK_SECRET) "
+                    + "pero le falta el token (MERCADOPAGO_ACCESS_TOKEN, payment.mercadopago.access-token). Se "
+                    + "configuran las dos o ninguna (ADR 0016, D.4).");
+        }
     }
 
     // HTTP/1.1 y tiempos máximos: si Mercado Pago no responde, se sabe en segundos, sin dejar la petición colgada.

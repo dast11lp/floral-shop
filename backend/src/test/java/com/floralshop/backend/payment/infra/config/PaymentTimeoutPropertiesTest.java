@@ -19,7 +19,7 @@ class PaymentTimeoutPropertiesTest {
 
     private static MercadoPagoProperties mercadoPago(Duration creationConnect, Duration creationRead,
                                                      Duration statusConnect, Duration statusRead) {
-        return new MercadoPagoProperties("APP_USR-123", "https://api.mercadopago.com",
+        return new MercadoPagoProperties("APP_USR-123", "clave-inventada", "https://api.mercadopago.com",
                 "http://localhost:3000/pago/resultado", Duration.ofMinutes(15), creationConnect, creationRead,
                 statusConnect, statusRead);
     }

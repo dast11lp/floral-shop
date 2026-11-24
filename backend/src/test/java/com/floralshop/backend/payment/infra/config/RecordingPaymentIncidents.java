@@ -8,6 +8,7 @@ import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeSe
 import com.floralshop.backend.ordering.application.service.OrderPaymentOutcomeService.ClosureOutcome;
 import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.GatewayStatus;
+import com.floralshop.backend.payment.application.port.out.NotificationRejection;
 import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
 import com.floralshop.backend.payment.domain.model.PaymentStatus;
 
@@ -93,5 +94,17 @@ final class RecordingPaymentIncidents implements PaymentIncidents {
                                      ClosureOutcome orderClosure) {
         calls.add("paymentStatusChanged " + orderCode + " " + paymentId + " " + providerReference + " " + before + " "
                 + after + " " + orderApproval + " " + orderClosure);
+    }
+
+    @Override
+    public void notificationRejected(String provider, NotificationRejection reason, String providerReference,
+                                     String timestamp, boolean requestIdPresent) {
+        calls.add("notificationRejected " + provider + " " + reason + " " + providerReference + " " + timestamp + " "
+                + requestIdPresent);
+    }
+
+    @Override
+    public void notificationWithoutReference(String provider) {
+        calls.add("notificationWithoutReference " + provider);
     }
 }

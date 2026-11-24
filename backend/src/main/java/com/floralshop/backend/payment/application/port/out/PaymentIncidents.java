@@ -82,4 +82,18 @@ public interface PaymentIncidents {
     // (decisión 5 de la tanda 5, 2026-11-23).
     void paymentStatusChanged(UUID orderCode, long paymentId, String providerReference, PaymentStatus before,
                               PaymentStatus after, ApprovalOutcome orderApproval, ClosureOutcome orderClosure);
+
+    // D.4, paso 1: la firma de un aviso no pasó (se respondió 401 y no se procesó nada). Es un aviso, no un error: un
+    // aviso falso no hace daño. Pero si se repite con avisos reales, la clave está mal configurada y ningún pago se
+    // confirma; por eso la línea lleva lo que permite distinguirlo: el motivo, la referencia (tal como llegó; viene de
+    // fuera, así que se escapa), la hora firmada (timestamp, tal como llegó) y si vino el identificador de la
+    // petición. Nunca la clave ni las firmas. Aquí se enchufará la alerta de "muchas seguidas" (P11).
+    // Lo llama la recepción del aviso, que es un adaptador de entrada, y no la capa de aplicación: así todas las
+    // líneas de los pagos quedan en un mismo lugar (decisión 4 del paso 4, 2026-11-24).
+    void notificationRejected(String provider, NotificationRejection reason, String providerReference,
+                              String timestamp, boolean requestIdPresent);
+
+    // D.4: un aviso con la firma correcta que no dice de qué cobro es. No hay nada que procesar y se respondió 200:
+    // reenviarlo no serviría de nada. Es un aviso, porque no debería pasar (decisión 3 del paso 4, 2026-11-24).
+    void notificationWithoutReference(String provider);
 }

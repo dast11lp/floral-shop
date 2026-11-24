@@ -35,6 +35,9 @@ payment:
     lock-timeout: 5s
   mercadopago:
     access-token: ${MERCADOPAGO_ACCESS_TOKEN:}
+    # La clave para comprobar la firma de los avisos (ADR 0016, D.4, paso 1). Va con el token: las dos o ninguna;
+    # con solo una, la aplicación no arranca.
+    webhook-secret: ${MERCADOPAGO_WEBHOOK_SECRET:}
     base-url: https://api.mercadopago.com
     # Adonde vuelve el cliente después de pagar: la página de resultado del frontend (fase 5).
     return-url: ${PAYMENT_RETURN_URL:http://localhost:3000/pago/resultado}
