@@ -221,6 +221,19 @@ class StartPaymentApiIntegrationTest {
         pay("00000000-0000-4000-8000-000000000000", "CARD").andExpect(status().isNotFound());
     }
 
+    // Un pedido de pago inválido sigue respondiendo con su explicación (ProblemDetail, del manejador global): el
+    // manejador de errores de los avisos, sin cuerpo, cubre solo la recepción de avisos, aunque esté en este mismo
+    // paquete (ADR 0016, F, "El paso 4", decisión 5).
+    @Test
+    void anInvalidRequestKeepsItsExplanation() throws Exception {
+        mockMvc.perform(post("/api/v1/orders/{code}/payments", orderCode)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"method\": \"CARD\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400));
+        mercadoPago.verify(0, postRequestedFor(urlEqualTo("/v1/orders")));
+    }
+
     // ADR 0016, D.10: un pedido pendiente de pago con la marca de "sin franja" no se paga. El cliente ve el mismo
     // 409 que un pedido que no se puede pagar, y queda un error operativo en el log, sin datos personales.
     @Test

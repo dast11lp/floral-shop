@@ -13,12 +13,13 @@ import com.floralshop.backend.payment.application.port.out.PaymentIncidents;
 import com.floralshop.backend.payment.domain.model.PaymentStatus;
 
 // Un PaymentIncidents que solo anota qué se pidió, una línea de texto por llamada, en orden. Para las pruebas de la
-// transacción (tanda 4) y del coordinador (tanda 5). Admite llamadas desde varios hilos.
-final class RecordingPaymentIncidents implements PaymentIncidents {
+// transacción (tanda 4), del coordinador (tanda 5) y de la recepción de avisos (paso 4). Admite llamadas desde varios
+// hilos.
+public final class RecordingPaymentIncidents implements PaymentIncidents {
 
-    final List<String> calls = new CopyOnWriteArrayList<>();
+    public final List<String> calls = new CopyOnWriteArrayList<>();
 
-    void clear() {
+    public void clear() {
         calls.clear();
     }
 

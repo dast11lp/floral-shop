@@ -27,7 +27,9 @@ import com.floralshop.backend.payment.domain.exception.PaymentStartingException;
 //      Un pedido con datos inconsistentes (D.10) da el mismo 409, y además deja un error operativo en el log.
 // 422: la opción de pago no está disponible.
 // 502: la pasarela falló. El detalle técnico va al log; al cliente, un mensaje genérico.
-@RestControllerAdvice(basePackageClasses = PaymentController.class)
+// Cubre solo PaymentController: la recepción de avisos, en el mismo paquete, tiene su propio manejador
+// (PaymentNotificationExceptionHandler; ADR 0016, F, "El paso 4", decisión 5).
+@RestControllerAdvice(assignableTypes = PaymentController.class)
 @Order(Ordered.HIGHEST_PRECEDENCE)
 class PaymentExceptionHandler {
 
