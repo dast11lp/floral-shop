@@ -73,7 +73,7 @@ class StartPaymentServiceTest {
                 new CustomerContact("Ana", "ana@example.com", "3000000000"), "Calle 1 # 2-3", 1L, "Chapinero",
                 new BigDecimal("15000"), 9L, LocalDate.of(2026, 11, 20), LocalTime.of(9, 0), LocalTime.of(11, 0),
                 24, 2, List.of(new OrderLine(5L, "Ramo de rosas", "Grande", new BigDecimal("130000"), 1, 24, 2)),
-                CREATED.plusSeconds(15 * 60), CREATED.plusSeconds(51 * 60));
+                CREATED.plusSeconds(15 * 60), CREATED.plusSeconds(51 * 60), null);
     }
 
     // Un intento recién guardado: pendiente, todavía sin cobro en la pasarela.

@@ -37,6 +37,7 @@ import com.floralshop.backend.payment.application.port.out.CheckoutSession;
 import com.floralshop.backend.payment.application.port.out.PaymentRepositoryPort;
 import com.floralshop.backend.payment.application.port.out.PaymentSettingsRepositoryPort;
 import com.floralshop.backend.payment.domain.exception.OrderNotPayableException;
+import com.floralshop.backend.payment.domain.exception.OrderSlotInconsistentException;
 import com.floralshop.backend.payment.domain.exception.PaymentAlreadyInProgressException;
 import com.floralshop.backend.payment.domain.exception.PaymentAttemptClosedException;
 import com.floralshop.backend.payment.domain.exception.PaymentAttemptsExhaustedException;
@@ -75,12 +76,16 @@ class PaymentAttemptServiceTest {
 
     // Creado hace 5 minutos; su retención vence a los 15 (dentro de 10 minutos) y su tope es a los 51.
     private static Order order(OrderStatus status, Instant holdExpiresAt) {
+        return order(status, holdExpiresAt, null);
+    }
+
+    private static Order order(OrderStatus status, Instant holdExpiresAt, Instant noSlotSince) {
         Instant created = NOW.minusSeconds(5 * 60);
         return new Order(42L, CODE, status,
                 new CustomerContact("Ana", "ana@example.com", "3000000000"), "Calle 1 # 2-3", 1L, "Chapinero",
                 new BigDecimal("15000"), 9L, LocalDate.of(2026, 11, 20), LocalTime.of(9, 0), LocalTime.of(11, 0),
                 24, 2, List.of(new OrderLine(5L, "Ramo de rosas", "Grande", new BigDecimal("130000"), 1, 24, 2)),
-                holdExpiresAt, created.plusSeconds(51 * 60));
+                holdExpiresAt, created.plusSeconds(51 * 60), noSlotSince);
     }
 
     private static Order payableOrder() {
@@ -142,6 +147,21 @@ class PaymentAttemptServiceTest {
         assertThatThrownBy(() -> service.reserve(CODE, CARD)).isInstanceOf(OrderNotPayableException.class);
         verify(payments, never()).save(any());
         verifyNoInteractions(holds);
+    }
+
+    // ADR 0016, D.10: pendiente de pago con la marca de "sin franja" es un dato inconsistente. No se inicia un pago,
+    // ni siquiera se devuelve un enlace ya creado, aunque la retención siga vigente.
+    @Test
+    void aPendingOrderWithTheNoSlotMarkIsInconsistentAndCannotBePaid() {
+        when(orderLocks.lockByPublicCode(CODE))
+                .thenReturn(order(OrderStatus.PENDING_PAYMENT, NOW.plusSeconds(600), NOW.minusSeconds(60)));
+
+        assertThatThrownBy(() -> service.reserve(CODE, CARD))
+                .isInstanceOfSatisfying(OrderSlotInconsistentException.class,
+                        ex -> assertThat(ex.orderCode()).isEqualTo(CODE))
+                // Para el cliente, el mismo mensaje que un pedido que no se puede pagar.
+                .hasMessage(new OrderNotPayableException(CODE).getMessage());
+        verifyNoInteractions(payments, holds, settings);
     }
 
     // --- reserve: el pago pendiente que ya tenía el pedido ---

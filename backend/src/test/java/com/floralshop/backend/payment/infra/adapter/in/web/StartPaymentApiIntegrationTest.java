@@ -76,6 +76,8 @@ class StartPaymentApiIntegrationTest {
     static void mercadoPagoProperties(DynamicPropertyRegistry registry) {
         registry.add("payment.mercadopago.base-url", mercadoPago::baseUrl);
         registry.add("payment.mercadopago.access-token", () -> "APP_USR-credencial-inventada");
+        // Las dos o ninguna (ADR 0016, D.4): con el token va una clave de avisos, también inventada.
+        registry.add("payment.mercadopago.webhook-secret", () -> "clave-de-avisos-inventada");
     }
 
     @Autowired
@@ -217,6 +219,47 @@ class StartPaymentApiIntegrationTest {
     @Test
     void anUnknownOrderIsNotFound() throws Exception {
         pay("00000000-0000-4000-8000-000000000000", "CARD").andExpect(status().isNotFound());
+    }
+
+    // Un pedido de pago inválido sigue respondiendo con su explicación (ProblemDetail, del manejador global): el
+    // manejador de errores de los avisos, sin cuerpo, cubre solo la recepción de avisos, aunque esté en este mismo
+    // paquete (ADR 0016, F, "El paso 4", decisión 5).
+    @Test
+    void anInvalidRequestKeepsItsExplanation() throws Exception {
+        mockMvc.perform(post("/api/v1/orders/{code}/payments", orderCode)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"method\": \"CARD\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400));
+        mercadoPago.verify(0, postRequestedFor(urlEqualTo("/v1/orders")));
+    }
+
+    // ADR 0016, D.10: un pedido pendiente de pago con la marca de "sin franja" no se paga. El cliente ve el mismo
+    // 409 que un pedido que no se puede pagar, y queda un error operativo en el log, sin datos personales.
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void aPendingOrderWithTheNoSlotMarkIsAConflictAndLeavesAnOperationalError(CapturedOutput output)
+            throws Exception {
+        jdbc.update("update customer_order set no_slot_since = now() where public_code = ?::uuid", orderCode);
+
+        pay(orderCode, "CARD")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail").value(containsString("no está pendiente de pago")));
+
+        mercadoPago.verify(0, postRequestedFor(urlEqualTo("/v1/orders")));
+        assertThat(paymentCount()).isZero();
+        assertThat(output).contains("Error operativo", orderCode, "D.10").doesNotContain("ana@example.com");
+    }
+
+    // Un pedido que simplemente ya no se puede pagar no es un error operativo: no deja esa línea en el log.
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void aCancelledOrderIsAConflictWithoutAnOperationalError(CapturedOutput output) throws Exception {
+        jdbc.update("update customer_order set status = 'CANCELLED' where public_code = ?::uuid", orderCode);
+
+        pay(orderCode, "CARD").andExpect(status().isConflict());
+
+        assertThat(output).doesNotContain("Error operativo");
     }
 
     // Si Mercado Pago falla, el intento queda FAILED (no pendiente a medias) y el cliente puede reintentar.

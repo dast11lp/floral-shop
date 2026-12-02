@@ -91,6 +91,11 @@ public class CustomerOrderJpaEntity {
     @Column(name = "hold_limit_at", nullable = false, updatable = false)
     private Instant holdLimitAt;
 
+    // Cuándo entró en PENDING_PAYMENT_NO_SLOT (ADR 0016, D.10). Solo se lee: Hibernate nunca la escribe. La anota
+    // una consulta de actualización en la transición a ese estado (PR 3), y nada la borra ni la cambia después.
+    @Column(name = "no_slot_since", insertable = false, updatable = false)
+    private Instant noSlotSince;
+
     // La rellena la base con now(): Hibernate nunca la escribe.
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private Instant createdAt;
@@ -135,6 +140,7 @@ public class CustomerOrderJpaEntity {
     public UUID getPublicCode() { return publicCode; }
     public Instant getHoldExpiresAt() { return holdExpiresAt; }
     public Instant getHoldLimitAt() { return holdLimitAt; }
+    public Instant getNoSlotSince() { return noSlotSince; }
     public OrderStatusColumn getStatus() { return status; }
     public String getCustomerName() { return customerName; }
     public String getCustomerEmail() { return customerEmail; }

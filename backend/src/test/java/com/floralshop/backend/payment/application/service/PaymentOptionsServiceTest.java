@@ -11,8 +11,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import com.floralshop.backend.payment.application.port.out.CancelRequest;
+import com.floralshop.backend.payment.application.port.out.CancelResult;
 import com.floralshop.backend.payment.application.port.out.CheckoutRequest;
 import com.floralshop.backend.payment.application.port.out.CheckoutSession;
+import com.floralshop.backend.payment.application.port.out.GatewayStatus;
 import com.floralshop.backend.payment.application.port.out.PaymentGateway;
 import com.floralshop.backend.payment.application.port.out.PaymentMethodPolicyRepositoryPort;
 import com.floralshop.backend.payment.domain.model.PaymentMethod;
@@ -41,6 +44,16 @@ class PaymentOptionsServiceTest {
 
             @Override
             public CheckoutSession createCheckout(CheckoutRequest request) {
+                throw new UnsupportedOperationException("No se usa en estas pruebas");
+            }
+
+            @Override
+            public GatewayStatus queryStatus(String providerReference) {
+                throw new UnsupportedOperationException("No se usa en estas pruebas");
+            }
+
+            @Override
+            public CancelResult cancelCheckout(CancelRequest request) {
                 throw new UnsupportedOperationException("No se usa en estas pruebas");
             }
         };

@@ -14,6 +14,7 @@ import com.floralshop.backend.payment.application.port.out.CheckoutSession;
 import com.floralshop.backend.payment.application.port.out.PaymentRepositoryPort;
 import com.floralshop.backend.payment.application.port.out.PaymentSettingsRepositoryPort;
 import com.floralshop.backend.payment.domain.exception.OrderNotPayableException;
+import com.floralshop.backend.payment.domain.exception.OrderSlotInconsistentException;
 import com.floralshop.backend.payment.domain.exception.PaymentAlreadyInProgressException;
 import com.floralshop.backend.payment.domain.exception.PaymentAttemptClosedException;
 import com.floralshop.backend.payment.domain.exception.PaymentAttemptsExhaustedException;
@@ -50,6 +51,8 @@ public class PaymentAttemptService {
     // El candado se toma ANTES de revisar: así nadie (el job, un aviso, otro clic) cambia el pedido entre la
     // revisión y el guardado. Quien llegue mientras tanto espera su turno y ve lo que quedó aquí.
     // Las revisiones, en orden:
+    //   0. un pedido pendiente de pago con la marca de "sin franja" es un dato inconsistente: no se paga, y quien
+    //      traduce el error deja un error operativo (D.10; revisión del 2026-11-22);
     //   1. el pedido sigue pendiente de pago y su retención no venció (A.8 y A.9);
     //   2. si ya hay un pago pendiente:
     //      - con enlace y la misma opción: se devuelve ese (el cliente recargó la página), sin llamar a la pasarela;
@@ -62,6 +65,11 @@ public class PaymentAttemptService {
         Order order = orderLocks.lockByPublicCode(orderCode);
         Instant now = clock.instant();
 
+        // Pendiente de pago pero con la marca de "sin franja": datos inconsistentes (ADR 0016, D.10). Va primero,
+        // antes incluso de devolver un enlace ya creado: nadie debe pagar un pedido cuya franja ya se liberó.
+        if (order.status() == OrderStatus.PENDING_PAYMENT && !order.isPendingWithSlot()) {
+            throw new OrderSlotInconsistentException(orderCode);
+        }
         if (order.status() != OrderStatus.PENDING_PAYMENT || !order.holdExpiresAt().isAfter(now)) {
             throw new OrderNotPayableException(orderCode);
         }

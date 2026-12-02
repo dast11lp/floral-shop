@@ -14,8 +14,10 @@ import org.springframework.test.web.servlet.MockMvc;
 import com.floralshop.backend.TestcontainersConfiguration;
 
 // Punta a punta con Postgres real: la política que crea la migración V7 y el adaptador de Mercado Pago
-// con una credencial inventada (solo importa que no esté vacía; aquí no se llama a Mercado Pago).
-@SpringBootTest(properties = "payment.mercadopago.access-token=TEST-credencial-inventada")
+// con una credencial y una clave de avisos inventadas (solo importa que no estén vacías: van las dos o ninguna; aquí no
+// se llama a Mercado Pago).
+@SpringBootTest(properties = {"payment.mercadopago.access-token=TEST-credencial-inventada",
+        "payment.mercadopago.webhook-secret=clave-de-avisos-inventada"})
 @AutoConfigureMockMvc
 @Import(TestcontainersConfiguration.class)
 class PaymentOptionsApiIntegrationTest {

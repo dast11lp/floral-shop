@@ -24,6 +24,8 @@ import jakarta.persistence.Entity;
 class ArchitectureTest {
 
     private static final String BASE = "com.floralshop.backend";
+    // Lo común de todos los módulos (ADR 0010): la regla 4 lo deja usar a cualquiera.
+    private static final String SHARED = "shared";
 
     private static JavaClasses mainClasses;
     private static Set<String> modules;
@@ -82,11 +84,15 @@ class ArchitectureTest {
 
     // Regla 4: un módulo solo usa la API pública de otro (application.service y domain).
     // Lo interno es infra y application.port: ningún otro módulo debe tocarlo.
+    // Excepción: shared no es un módulo de negocio, sino lo común de todos (ADR 0010). Cualquier módulo puede usarlo
+    // entero; por ejemplo, shared/infra/persistence/LockTimeouts, que usan los adaptadores del pedido y del pago.
+    // La regla sigue valiendo para shared: no puede usar lo interno de los demás.
     @Test
     void modulesOnlyUseTheApiOfOtherModules() {
         for (String module : modules) {
             String[] internalsOfOthers = modules.stream()
                     .filter(other -> !other.equals(module))
+                    .filter(other -> !other.equals(SHARED))
                     .flatMap(other -> Stream.of(
                             BASE + "." + other + ".infra..",
                             BASE + "." + other + ".application.port.."))
@@ -97,6 +103,21 @@ class ArchitectureTest {
                     .because("el módulo '" + module + "' solo puede usar la API pública de los otros (ADR 0001, regla 4)")
                     .check(mainClasses);
         }
+    }
+
+    // La otra cara de la excepción de la regla 4: shared no conoce a ningún módulo de negocio. Si lo hiciera, lo
+    // "común" dependería de un módulo, y todos los que usan shared arrastrarían ese módulo (ADR 0010).
+    @Test
+    void sharedDependsOnNoOtherModule() {
+        String[] otherModules = modules.stream()
+                .filter(module -> !module.equals(SHARED))
+                .map(module -> BASE + "." + module + "..")
+                .toArray(String[]::new);
+
+        noClasses().that().resideInAPackage(BASE + "." + SHARED + "..")
+                .should().dependOnClassesThat().resideInAnyPackage(otherModules)
+                .because("shared es lo común de todos los módulos y no puede depender de ninguno (ADR 0010)")
+                .check(mainClasses);
     }
 
     // Regla 5 (parte 1): las entidades JPA solo viven en el adapter de persistencia de su módulo.

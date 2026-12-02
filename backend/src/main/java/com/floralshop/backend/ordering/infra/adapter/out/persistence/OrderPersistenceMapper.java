@@ -7,6 +7,7 @@ import com.floralshop.backend.ordering.domain.model.OrderStatus;
 
 // Convierte entre el pedido del dominio y sus entidades JPA, en las dos direcciones.
 // subtotal, total y lineTotal se guardan ya calculados por el dominio, para consultas y reportes.
+// noSlotSince solo va de la base al dominio: la entidad no la escribe (ver CustomerOrderJpaEntity).
 class OrderPersistenceMapper {
 
     CustomerOrderJpaEntity toEntity(Order order) {
@@ -31,7 +32,7 @@ class OrderPersistenceMapper {
                 entity.getSlotId(), entity.getSlotDate(), entity.getSlotStart(), entity.getSlotEnd(),
                 entity.getCraftingHours(), entity.getSlotUnits(),
                 entity.getLines().stream().map(this::toDomain).toList(),
-                entity.getHoldExpiresAt(), entity.getHoldLimitAt());
+                entity.getHoldExpiresAt(), entity.getHoldLimitAt(), entity.getNoSlotSince());
     }
 
     private OrderLine toDomain(OrderLineJpaEntity line) {

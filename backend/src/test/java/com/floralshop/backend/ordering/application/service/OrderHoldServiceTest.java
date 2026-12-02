@@ -49,7 +49,7 @@ class OrderHoldServiceTest {
                 "Calle 1 # 2-3", 1L, "Chapinero", new BigDecimal("15000"), 9L, LocalDate.of(2026, 11, 20),
                 LocalTime.of(9, 0), LocalTime.of(11, 0), 24, 2,
                 List.of(new OrderLine(5L, "Ramo de rosas", "Grande", new BigDecimal("130000"), 1, 24, 2)),
-                EXPIRES, LIMIT);
+                EXPIRES, LIMIT, null);
     }
 
     // Pago iniciado a las 15:05 con 36 minutos: vence a las 15:41, antes del tope.
