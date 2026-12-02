@@ -1103,13 +1103,15 @@ Salvo las marcadas como resueltas, ninguna de estas cuestiones está decidida. L
     - El panel mostró ese envío como **502**, aunque el receptor y ngrok registraron 500. No se encontró por qué.
     - Queda para el pendiente 67.
   - **Para D.4:** la antigüedad del aviso sigue sin limitarse.
-- **V9 (pendiente, no bloqueante): ¿Mercado Pago borra las orders vencidas después de unos días?**
+- **V9 (hecha en parte el 2026-12-02, no bloqueante): ¿Mercado Pago borra las orders vencidas después de unos días?**
   - **Lo observado:**
     - la Order 4 (`failed / expired`, creada el 2026-11-13) respondía 200 el 2026-11-21, y responde **404** el 2026-11-22, en dos consultas separadas por unas horas;
     - las orders `failed / failed`, `canceled / canceled` y `processed / accredited` del 2026-11-12 y del 2026-11-13 siguen respondiendo 200;
     - otras cuatro orders de prueba antiguas, de las que no se anotó el estado, ya daban 404 el 2026-11-21.
+    - **El 2026-12-02** (consulta de solo lectura de las 14 orders de prueba que aparecen en las conversaciones; el script no muestra ids): 5 dan 404 y 9 siguen respondiendo 200, todas en un estado final que no es de vencimiento: 4 `processed / accredited`, 2 `failed / failed` y 3 `canceled / canceled`. **Ninguna de las que siguen está vencida** (`canceled / expired` o `failed / expired`): la `canceled / expired` y la de OTHE del 2026-11-22 no aparecen entre ellas. Las más antiguas que siguen son del 2026-11-12 (20 días).
+  - **Respuesta probable:** sí. Las orders vencidas desaparecen a los días (la Order 4, en menos de 9 días; las del 2026-11-22, en menos de 10), y las pagadas, rechazadas o canceladas a mano siguen al menos 20 días. No se sabe el plazo exacto, y como el script no muestra ids, la relación entre cada 404 y su estado anterior se deduce de los estados que siguen, no se ve.
   - **Por qué importa:** con D.4 y la decisión del adaptador (F, punto 2), un 404 cuenta como "no respondió". Un pago cuya order desapareciera no se resolvería nunca por consulta. Lo cubre la alerta de 24 horas de A.17, pero conviene saberlo.
-  - **Cómo se comprueba:** volver a consultar, días después, las orders de prueba del 2026-11-22 (`canceled / expired`, `canceled / canceled` y la de OTHE) y las antiguas. Anotar cuáles desaparecen, en qué estado estaban y cuántos días después. Se repite antes de abrir el PR de la parte 2.
+  - **Para el PR 3:** al decidir la conciliación (A.17), contar con que la order de un pago que venció hace días puede dar 404, y entonces la consulta no lo resuelve nunca (lo cubre la alerta de 24 horas).
 
 #### Comprobaciones del 2026-11-21 y del 2026-11-22 (para el paso 1 de la parte 2 del PR 2)
 
